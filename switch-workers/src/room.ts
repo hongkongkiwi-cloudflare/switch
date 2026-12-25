@@ -14,6 +14,8 @@ interface ChatMessage {
   author_type: string;
   author: string;
   body: string;
+  thread_root_id: string | null;
+  attachments_json: string;
   created_at: string;
 }
 
@@ -30,15 +32,17 @@ export class RoomDO extends DurableObject<Env> {
     authorType: ChatMessage["author_type"],
     author: string,
     body: string,
+    extra: { threadRootId?: string | null; attachmentsJson?: string } = {},
   ): Promise<PostedMessage> {
     const roomId = this.ctx.id.name;
     if (!roomId) throw new Error("RoomDO must be addressed by name (the room id)");
     const seq = await this.nextSeq();
     const result = await this.env.DB.prepare(
-      "INSERT INTO messages (room_id, seq, author_type, author, body) VALUES (?1, ?2, ?3, ?4, ?5) " +
-        "RETURNING id, room_id, seq, author_type, author, body, created_at",
+      "INSERT INTO messages (room_id, seq, author_type, author, body, thread_root_id, attachments_json) " +
+        "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
+        "RETURNING id, room_id, seq, author_type, author, body, thread_root_id, attachments_json, created_at",
     )
-      .bind(roomId, seq, authorType, author, body)
+      .bind(roomId, seq, authorType, author, body, extra.threadRootId ?? null, extra.attachmentsJson ?? "[]")
       .first<ChatMessage>();
     if (!result) throw new Error("message insert returned no row");
 

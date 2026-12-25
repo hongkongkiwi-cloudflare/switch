@@ -49,29 +49,42 @@ match.
       `/rooms` list/create/get/patch/delete, agents attach/detach + per-agent
       room settings, roles CRUD, routing read/write, group filing, archive/
       unarchive, `/room-groups` CRUD + `PUT /room-groups/:id/rooms`
-- [x] Agent sessions surface: `GET /chats/:room/activity` → empty
-      `{items, approvals}`, `POST /chats/:room/controls` → `commandId`,
-      `POST /chats/:room/warm`, `GET /chats/activity/events` SSE (`ready` +
-      a disclosed unsupported note), `/agent-sessions/.../answer`. Real
-      activity needs sessions on a user's machine — our agents run in the
-      Worker, so the honest answer is an empty stream, not a fake one.
-- [x] `agent-directory`: `/agents` list (allPages-compatible), create,
-      get/patch/delete, rename/display-name/description/icon PUTs,
+- [x] Agent directory: `/agents` list (allPages-compatible), create,
+      get/patch/delete, rename, display-name/description/icon PUTs,
       `/agents/known-types`, `/agents/icon-choices`
 - [x] Templates: list/get/create/patch/delete in D1, `/templates/validate`,
       run accepted
 - [x] Skills: list/get/create/patch/delete, share/unshare/duplicate,
-      attach to agents and rooms (`/agents/:id/skills`, `/rooms/:id/skills`),
-      `/skills/limits`, sharing-setting, import (accepted), removal notices
+      attach to agents and rooms, `/skills/limits`, sharing-setting, import
+      (accepted), removal notices
+- [x] Session surface, honestly empty: `GET /chats/:room/activity` →
+      `{items: [], approvals: []}` (our agents run in the Worker, not on a
+      user's machine), controls → `commandId`, warm ok, activity SSE sends
+      `ready` plus a disclosed unsupported note
+- [x] Runtime features: threads (`threadRootId` on send, the thread
+      messages page), attachments (multipart upload to D1, served back,
+      metadata on the message), schedules (cron or one-off, run by the
+      Worker's own cron trigger — evaluated in UTC, disclosed), auto-route
+      (Workers AI decision backend, room-level and workspace default, triage
+      fallback), decision settings (`/decision-settings`,
+      `/decision-settings/default-routing`, a real `/decision-settings/test`
+      that runs a decision), management (the Worker reports itself as the
+      one controller; agents as managed agents)
 - [x] Stubs with real shapes: `/auth/config`, `/auth/session`,
-      `/decision-settings`, `/management/providers|controllers`,
-      `/chats/agent-candidates`, `/rooms/agent-candidates`, plugins,
-      references/documents/packages, service-connections, messaging-apps,
-      connector-apps (disclosed unsupported), agent-secrets
-- [ ] Connectors with real external services (needs connector runtime —
-      out of scope for a Workers-only server)
-- [ ] Decision routing with a real decision service
-- [ ] Management with real agent controllers (machines)
+      `/management/providers`, plugins, references/documents/packages,
+      service-connections, messaging-apps, agent-secrets; `/chats` answers
+      `{chats: [...]}` and `/auth/me` carries `has_password` (found by the
+      client-level integration test)
+- [x] Client-level integration test: upstream's own switch-client classes
+      (Account/Chats/Rooms/RoomGroups/Directory/Settings/Templates/Skills)
+      driven against the live server with a cookie jar —
+      `SWITCH_E2E_BASE=… npx vitest run tests/client-integration.test.ts`
+- [x] Connectors + service connections: honest, disclosed stubs — a
+      Workers-only server has no connector runtime
+- [ ] Decision routing with an external endpoint (refused with a disclosed
+      422; the server's own Workers AI backend is implemented)
+- [ ] Management with real enrolled machines (nothing to enroll — agents run
+      in the Worker)
 
 Each module: import upstream schemas as oracle → build responses → contract
 tests → verify against the real Console app. Estimate: Tier 1 is days; full

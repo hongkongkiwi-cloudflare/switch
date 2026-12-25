@@ -9,6 +9,8 @@ import {
   extractAnthropicReply,
   extractOpenAIReply,
 } from "./lib";
+import { decideAgent } from "./decision";
+import { workspaceDefaultRouting } from "./tier2";
 
 export interface AgentSpec {
   name: string;
@@ -30,6 +32,83 @@ export async function runAgent(env: Env, roomId: string, agent: AgentSpec, since
       "switch",
       `agent ${agent.name} failed: ${error instanceof Error ? error.message : String(error)}`,
     );
+  }
+}
+
+/** Everything that happens after a message lands: mirror it to linked chats,
+ * run agents the text names, and — when no one is named and the room's (or
+ * the workspace's default) routing mode is auto_route — ask the decision
+ * model who answers. Shared by the HTTP API and the Console /chats contract. */
+export async function dispatchNewMessage(
+  env: Env,
+  roomId: string,
+  message: { id: number },
+  mentions: string[],
+  authorType: "user" | "agent" | "system",
+  body: string,
+  originProvider?: string,
+): Promise<void> {
+  await mirrorToChats(env, roomId, body, originProvider);
+  const { results: agents } = await env.DB.prepare(
+    "SELECT name, provider, model, instructions FROM agents WHERE active = 1",
+  ).all<{ name: string; provider: string; model: string | null; instructions: string }>();
+
+  const named = agents.filter((a) => mentions.includes(a.name.toLowerCase()));
+  if (named.length > 0) {
+    // We are already running as background work (ctx.waitUntil), so run the
+    // agents here — a nested ctx.waitUntil never registers.
+    for (const agent of named) {
+      await runAgent(env, roomId, agent, message.id);
+    }
+    return;
+  }
+  if (authorType !== "user") return;
+  await autoRoute(env, roomId, message.id, body, agents);
+}
+
+/** Auto-route: ask the decision model which agent takes an unaddressed
+ * message. No fit and no triage agent -> stay quiet, like mentions_only. */
+async function autoRoute(
+  env: Env,
+  roomId: string,
+  messageId: number,
+  body: string,
+  agents: { name: string; provider: string; model: string | null; instructions: string }[],
+): Promise<void> {
+  const room = await env.DB.prepare("SELECT settings_json FROM rooms WHERE id = ?1")
+    .bind(roomId)
+    .first<{ settings_json: string }>();
+  let mode: string | null = null;
+  let fallbackId: string | null = null;
+  if (room) {
+    try {
+      const settings = JSON.parse(room.settings_json || "{}") as Record<string, unknown>;
+      mode = (settings.routing_mode as string | undefined) ?? null;
+      fallbackId = (settings.fallback_agent_id as string | undefined) ?? null;
+    } catch {
+      mode = null;
+    }
+  }
+  if (!mode) mode = await workspaceDefaultRouting(env);
+  if (mode !== "auto_route") return;
+
+  const candidates = agents.map((a) => ({ id: a.name, name: a.name, description: a.instructions }));
+  const decision = await decideAgent(env.AI, env.DEFAULT_MODEL, candidates, body);
+  const pick = decision.agentId ? agents.find((a) => a.name === decision.agentId) ?? null : null;
+  if (pick) {
+    await runAgent(env, roomId, pick, messageId);
+    return;
+  }
+  if (fallbackId) {
+    const fallback = agents.find((a) => a.name.toLowerCase() === fallbackId!.toLowerCase());
+    if (fallback) {
+      await runAgent(env, roomId, fallback, messageId);
+      return;
+    }
+  }
+  if (decision.error) {
+    // Fail visibly, once per message, without blocking the sender.
+    await postToRoom(env, roomId, "system", "switch", `auto-route could not decide: ${decision.error}`);
   }
 }
 

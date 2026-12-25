@@ -19,7 +19,8 @@
 
 import { verifyCfAccess } from "./access";
 import { handleConsole } from "./console";
-import { mirrorToChats, postToRoom, runAgent } from "./agents";
+import { runDueSchedules } from "./tier2";
+import { dispatchNewMessage, mirrorToChats, postToRoom, runAgent } from "./agents";
 import {
   bearerToken,
   extractMentions,
@@ -88,6 +89,10 @@ export default {
         { status: 500 },
       );
     }
+  },
+
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    await runDueSchedules(env, ctx);
   },
 } satisfies ExportedHandler<Env>;
 
@@ -258,25 +263,13 @@ async function postAndRunAgents(
   origin: ChatOrigin | null,
 ): Promise<Response> {
   const { message, mentions } = await roomStub(env, room.id).post(authorType, author, body);
-  // Mirror the inbound message to every OTHER linked chat (UI -> Telegram,
-  // Telegram -> Slack, ...). Webhook-sourced messages skip their own chat.
-  ctx.waitUntil(mirrorToChats(env, room.id, `${author}: ${body}`, origin?.provider));
-
-  if (mentions.length > 0) {
-    const { results: agents } = await env.DB.prepare(
-      "SELECT name, provider, model, instructions FROM agents WHERE active = 1",
-    ).all<AgentRow>();
-    for (const agent of agents) {
-      if (!mentions.includes(agent.name.toLowerCase())) continue;
-      // runAgent posts the reply (and any failure notice) itself, then mirrors
-      // it to linked chats; agent replies never trigger further runs.
-      ctx.waitUntil(runAgent(env, room.id, agent, message.id));
-    }
-  }
+  // runAgent posts the reply (and any failure notice) itself, then mirrors it
+  // to linked chats; agent replies never trigger further runs.
+  ctx.waitUntil(
+    dispatchNewMessage(env, room.id, message, mentions, authorType, `${author}: ${body}`, origin?.provider),
+  );
   return Response.json({ message, mentions }, { status: 201 });
 }
-
-/** Send a message to every chat linked to the room except `originProvider`. */
 
 /** ACCESS_TOKEN gates reads/posts/WS; unset means open (dev) mode. */
 async function isAuthorized(request: Request, env: Env, url: URL): Promise<boolean> {

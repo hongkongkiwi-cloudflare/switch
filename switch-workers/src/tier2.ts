@@ -12,6 +12,11 @@ import {
   type AgentIdRow,
   type RoomRow2,
 } from "./rooms2";
+import { runAgent } from "./agents";
+import type { AgentSpec } from "./agents";
+import { buildChatMessage, type MessageRow } from "./console";
+import { decideAgent } from "./decision";
+import { nextCronRun } from "./cron";
 
 type Handler = (request: Request, env: Env, url: URL, method: string, path: string) => Promise<Response | null>;
 
@@ -19,7 +24,7 @@ export async function handleTier2(request: Request, env: Env, strippedPath: stri
   const url = new URL(request.url);
   const method = request.method;
   const path = decodeURIComponent(strippedPath).replace(/\/+$/, "") || "/";
-  for (const handler of [roomsRoutes, roomGroupsRoutes, agentRoutes, templateRoutes, skillRoutes, stubRoutes]) {
+  for (const handler of [roomsRoutes, roomGroupsRoutes, agentRoutes, templateRoutes, skillRoutes, runtimeRoutes, stubRoutes]) {
     const response = await (handler as Handler)(request, env, url, method, path);
     if (response) return response;
   }
@@ -968,6 +973,503 @@ const skillRoutes: Handler = async (request, env, url, method, path) => {
   }
   return null;
 };
+
+// ── Runtime: schedules, threads, attachments, auto-route, decision, management ─
+// Everything here is backed by real state: cron schedules run from the
+// Worker's cron trigger, threads and attachments are stored in D1, auto-route
+// decisions use Workers AI, and the Management page shows the Worker itself
+// as the machine the agents run on.
+
+export interface ScheduleRow {
+  id: string;
+  room_id: string;
+  agent_ids_json: string;
+  text: string;
+  cron: string | null;
+  run_at: string | null;
+  timezone: string;
+  paused: number;
+  next_run_at: string | null;
+  last_run_at: string | null;
+  created_at: string;
+}
+
+export function scheduleJson(s: ScheduleRow): unknown {
+  return {
+    id: s.id,
+    author_id: "user:manager",
+    author_agent_id: null,
+    agent_ids: JSON.parse(s.agent_ids_json || "[]") as string[],
+    text: s.text,
+    cron: s.cron ?? null,
+    run_at: s.run_at ?? null,
+    timezone: s.timezone,
+    paused: s.paused === 1,
+    next_run_at: s.next_run_at ?? null,
+    last_run_at: s.last_run_at ?? null,
+  };
+}
+
+async function scheduleRow(env: Env, roomId: string, scheduleId: string): Promise<ScheduleRow | null> {
+  return env.DB.prepare("SELECT * FROM room_schedules WHERE id = ?1 AND room_id = ?2")
+    .bind(scheduleId, roomId)
+    .first<ScheduleRow>();
+}
+
+async function getSetting(env: Env, key: string): Promise<Record<string, unknown> | null> {
+  const row = await env.DB.prepare("SELECT value_json FROM workspace_settings WHERE key = ?1")
+    .bind(key)
+    .first<{ value_json: string }>();
+  if (!row) return null;
+  try {
+    return JSON.parse(row.value_json) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+async function putSetting(env: Env, key: string, value: unknown): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO workspace_settings (key, value_json) VALUES (?1, ?2) " +
+      "ON CONFLICT (key) DO UPDATE SET value_json = excluded.value_json",
+  )
+    .bind(key, JSON.stringify(value))
+    .run();
+}
+
+/** The routing mode that applies to a room without its own: its workspace default, else mentions_only. */
+export async function workspaceDefaultRouting(env: Env): Promise<string> {
+  const setting = await getSetting(env, "default-routing");
+  return (setting?.mode as string | undefined) ?? "mentions_only";
+}
+
+const runtimeRoutes: Handler = async (request, env, url, method, path) => {
+  // Room schedules: /rooms/:id/schedules[/:id[/paused]]
+  const scheduleMatch = /^\/rooms\/([^/]+)\/schedules(?:\/([^/]+)(\/paused)?)?$/.exec(path);
+  if (scheduleMatch) {
+    const roomId = scheduleMatch[1];
+    const scheduleId = scheduleMatch[2];
+    const isPaused = scheduleMatch[3] === "/paused";
+    if (!(await roomRow(env, roomId))) return Response.json({ error: "room not found" }, { status: 404 });
+    if (!scheduleId && method === "GET") {
+      const { results } = await env.DB.prepare("SELECT * FROM room_schedules WHERE room_id = ?1 ORDER BY created_at")
+        .bind(roomId)
+        .all<ScheduleRow>();
+      return Response.json(results.map(scheduleJson));
+    }
+    if (!scheduleId && method === "POST") {
+      const body = (await request.json()) as {
+        agent_ids?: string[];
+        text?: string;
+        cron?: string | null;
+        run_at?: string | null;
+        timezone?: string;
+      };
+      if (!body.text?.trim()) return Response.json({ error: "text required" }, { status: 400 });
+      let nextRun: string | null = null;
+      if (body.cron) {
+        try {
+          nextRun = nextCronRun(body.cron, new Date());
+        } catch (error) {
+          return Response.json(
+            { error: `bad cron: ${error instanceof Error ? error.message : String(error)}` },
+            { status: 400 },
+          );
+        }
+      } else if (body.run_at) {
+        nextRun = body.run_at;
+      } else {
+        return Response.json({ error: "cron or run_at required" }, { status: 400 });
+      }
+      const scheduleIdNew = id();
+      await env.DB.prepare(
+        "INSERT INTO room_schedules (id, room_id, agent_ids_json, text, cron, run_at, timezone, next_run_at) " +
+          "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+      )
+        .bind(
+          scheduleIdNew,
+          roomId,
+          JSON.stringify(body.agent_ids ?? []),
+          body.text.trim(),
+          body.cron ?? null,
+          body.run_at ?? null,
+          body.timezone ?? "UTC",
+          nextRun,
+        )
+        .run();
+      const row = await scheduleRow(env, roomId, scheduleIdNew);
+      return Response.json(scheduleJson(row!), { status: 201 });
+    }
+    const row = await scheduleRow(env, roomId, scheduleId);
+    if (!row) return Response.json({ error: "schedule not found" }, { status: 404 });
+    if (isPaused && method === "PUT") {
+      const body = (await request.json()) as { paused: boolean };
+      await env.DB.prepare("UPDATE room_schedules SET paused = ?1 WHERE id = ?2")
+        .bind(body.paused ? 1 : 0, row.id)
+        .run();
+      return Response.json(scheduleJson((await scheduleRow(env, roomId, row.id))!));
+    }
+    if (!isPaused && method === "PUT") {
+      const body = (await request.json()) as {
+        agent_ids?: string[];
+        text?: string;
+        cron?: string | null;
+        run_at?: string | null;
+        timezone?: string;
+      };
+      let nextRun: string | null = null;
+      if (body.cron) {
+        try {
+          nextRun = nextCronRun(body.cron, new Date());
+        } catch (error) {
+          return Response.json(
+            { error: `bad cron: ${error instanceof Error ? error.message : String(error)}` },
+            { status: 400 },
+          );
+        }
+      } else if (body.run_at) {
+        nextRun = body.run_at;
+      }
+      await env.DB.prepare(
+        "UPDATE room_schedules SET agent_ids_json = ?1, text = ?2, cron = ?3, run_at = ?4, timezone = ?5, next_run_at = ?6 WHERE id = ?7",
+      )
+        .bind(
+          JSON.stringify(body.agent_ids ?? []),
+          body.text?.trim() ?? row.text,
+          body.cron ?? null,
+          body.run_at ?? null,
+          body.timezone ?? row.timezone,
+          nextRun,
+          row.id,
+        )
+        .run();
+      return Response.json(scheduleJson((await scheduleRow(env, roomId, row.id))!));
+    }
+    if (!isPaused && method === "DELETE") {
+      await env.DB.prepare("DELETE FROM room_schedules WHERE id = ?1").bind(row.id).run();
+      return Response.json({ ok: true });
+    }
+  }
+
+  // Auto-route triage agent: /rooms/:id/auto-route
+  if (/^\/rooms\/[^/]+\/auto-route$/.test(path) && method === "PUT") {
+    const roomId = path.split("/")[2];
+    const body = (await request.json()) as { fallback_agent?: string | null };
+    await saveSettings(env, roomId, { fallback_agent_id: body.fallback_agent ?? null });
+    const room = await roomRow(env, roomId);
+    if (!room) return Response.json({ error: "room not found" }, { status: 404 });
+    const fallbackId = body.fallback_agent ?? null;
+    const fallback = fallbackId
+      ? await env.DB.prepare("SELECT id, name FROM agents WHERE id = ?1 OR name = ?1").bind(fallbackId).first<AgentIdRow>()
+      : null;
+    return Response.json({
+      available: true,
+      reason: null,
+      fallback_agent: fallback?.id ?? null,
+      fallback_agent_name: fallback?.name ?? null,
+    });
+  }
+
+  // Decision settings — the server's own backend is Workers AI.
+  if (path === "/decision-settings" && method === "GET") {
+    const stored = await getSetting(env, "decision");
+    return Response.json({
+      backend: "server_default",
+      endpoint: null,
+      has_key: false,
+      threshold: (stored?.threshold as number | undefined) ?? null,
+      endpoint_allowed: false,
+      server_default: { label: "Workers AI", model: env.DEFAULT_MODEL ?? null },
+    });
+  }
+  if (path === "/decision-settings" && (method === "PUT" || method === "POST")) {
+    const body = (await request.json()) as { backend?: string; threshold?: number | null };
+    if (body.backend === "endpoint") {
+      return Response.json(
+        { detail: { code: "endpoint_not_allowed", message: "A Workers-only server decides with its own Workers AI model; external decision endpoints are not available." } },
+        { status: 422 },
+      );
+    }
+    if ("threshold" in body) await putSetting(env, "decision", { threshold: body.threshold });
+    const stored = await getSetting(env, "decision");
+    return Response.json({
+      backend: "server_default",
+      endpoint: null,
+      has_key: false,
+      threshold: (stored?.threshold as number | undefined) ?? null,
+      endpoint_allowed: false,
+      server_default: { label: "Workers AI", model: env.DEFAULT_MODEL ?? null },
+    });
+  }
+  if (path === "/decision-settings/default-routing" && (method === "GET" || method === "PUT")) {
+    if (method === "PUT") {
+      const body = (await request.json()) as { mode?: string | null };
+      const allowed = ["auto_route", "follow_ups", "mentions_only", null];
+      if (!allowed.includes(body.mode ?? null)) {
+        return Response.json({ detail: { code: "bad_mode", message: `mode must be one of ${allowed.join(", ")}` } }, { status: 422 });
+      }
+      await putSetting(env, "default-routing", { mode: body.mode ?? null });
+    }
+    const setting = await getSetting(env, "default-routing");
+    return Response.json({ mode: (setting?.mode as string | undefined) ?? null, server_default: "mentions_only" });
+  }
+  if (path === "/decision-settings/test" && method === "POST") {
+    const started = Date.now();
+    const { results } = await env.DB.prepare(
+      "SELECT id, name, description FROM agents WHERE active = 1 ORDER BY name",
+    ).all<{ id: string; name: string; description: string }>();
+    const sample =
+      (await env.DB.prepare(
+        "SELECT body FROM messages WHERE author_type = 'user' ORDER BY id DESC LIMIT 1",
+      ).first<{ body: string }>())?.body ?? "Who can summarise the latest discussion?";
+    const decision = await decideAgent(env.AI, env.DEFAULT_MODEL, results, sample);
+    return Response.json({
+      ok: decision.error === null,
+      agent: decision.agentId
+        ? (results.find((r) => r.id === decision.agentId)?.name ?? null)
+        : null,
+      model_choice: decision.agentId ? "auto_route" : null,
+      confidence: null,
+      latency_ms: Date.now() - started,
+      backend: "workers-ai",
+      error: decision.error ? { code: "decision_failed", message: decision.error } : null,
+    });
+  }
+
+  // Threads: /chats/:room/threads/:rootId/messages
+  const threadMatch = /^\/chats\/([^/]+)\/threads\/([^/]+)\/messages$/.exec(path);
+  if (threadMatch && method === "GET") {
+    const roomId = threadMatch[1];
+    const rootId = threadMatch[2];
+    const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
+    const before = url.searchParams.get("beforeSeq");
+    const params: (string | number)[] = [roomId, rootId];
+    let where = "room_id = ?1 AND (thread_root_id = ?2 OR id = ?2)";
+    if (before) {
+      params.push(Number(before));
+      where += ` AND seq < ?${params.length}`;
+    }
+    params.push(limit + 1);
+    const { results } = await env.DB.prepare(
+      `SELECT id, room_id, seq, author_type, author, body, thread_root_id, attachments_json, created_at FROM messages ` +
+        `WHERE ${where} ORDER BY seq DESC LIMIT ?${params.length}`,
+    )
+      .bind(...params)
+      .all<MessageRow>();
+    const hasMore = results.length > limit;
+    const page = hasMore ? results.slice(0, limit) : results;
+    const head = await env.DB.prepare("SELECT MAX(seq) AS s FROM messages WHERE room_id = ?1")
+      .bind(roomId)
+      .first<{ s: number | null }>();
+    return Response.json({
+      messages: page.reverse().map((r) => buildChatMessage(r)),
+      headSeq: head?.s ?? 0,
+      hasMore,
+    });
+  }
+
+  // Attachments: POST /chats/:room/attachments (multipart), GET /chats/:room/attachments/:id
+  const attachmentMatch = /^\/chats\/([^/]+)\/attachments(?:\/([^/]+))?$/.exec(path);
+  if (attachmentMatch && method === "POST") {
+    const roomId = attachmentMatch[1];
+    const form = await request.formData();
+    const file = form.get("file");
+    const uploadId = (form.get("uploadId") as string | null) ?? crypto.randomUUID();
+    if (!(file instanceof File)) return Response.json({ error: "file required" }, { status: 400 });
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (bytes.length > 20 * 1024 * 1024) {
+      return Response.json({ error: "attachment over 20 MiB is not stored on this server" }, { status: 413 });
+    }
+    await env.DB.prepare(
+      "INSERT INTO attachments (id, room_id, name, mime, size, bytes) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )
+      .bind(uploadId, roomId, file.name, file.type || "application/octet-stream", bytes.length, bytes)
+      .run();
+    return Response.json({
+      uploadId,
+      uri: `${url.origin}/chats/${roomId}/attachments/${uploadId}`,
+      filename: file.name,
+      mimetype: file.type || "application/octet-stream",
+      size: bytes.length,
+    });
+  }
+  if (attachmentMatch && attachmentMatch[2] && method === "GET") {
+    const row = await env.DB.prepare("SELECT name, mime, bytes FROM attachments WHERE id = ?1 AND room_id = ?2")
+      .bind(attachmentMatch[2], attachmentMatch[1])
+      .first<{ name: string; mime: string; bytes: Uint8Array | number[] | ArrayBuffer }>();
+    if (!row) return Response.json({ error: "attachment not found" }, { status: 404 });
+    const bytes =
+      row.bytes instanceof Uint8Array
+        ? row.bytes
+        : Array.isArray(row.bytes)
+          ? Uint8Array.from(row.bytes)
+          : new Uint8Array(row.bytes);
+    return new Response(bytes, {
+      headers: {
+        "content-type": row.mime,
+        "content-disposition": `inline; filename="${encodeURIComponent(row.name)}"`,
+      },
+    });
+  }
+
+  // Management: the Worker itself is the machine the agents run on.
+  if (path === "/management/controllers" && method === "GET") {
+    return Response.json([workerController(env)]);
+  }
+  if (/^\/management\/controllers\/[^/]+$/.test(path) && method === "GET") {
+    return Response.json(workerController(env));
+  }
+  if (path === "/management/agents" && method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT id, name, provider, model, display_name, icon_url, description, active, instructions, created_at FROM agents ORDER BY name",
+    ).all<ManagedAgentRow>();
+    return Response.json(results.map((a) => managedAgentJson(a)));
+  }
+  const managedMatch = /^\/management\/agents\/([^/]+)$/.exec(path);
+  if (managedMatch && method === "GET") {
+    const agent = await env.DB.prepare(
+      "SELECT id, name, provider, model, display_name, icon_url, description, active, instructions, created_at FROM agents WHERE id = ?1 OR name = ?1",
+    )
+      .bind(managedMatch[1])
+      .first<ManagedAgentRow>();
+    if (!agent) return Response.json({ error: "agent not found" }, { status: 404 });
+    return Response.json(managedAgentJson(agent));
+  }
+  if (path === "/management/workspace" && method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT id, name, provider, model, display_name, icon_url, description, active, instructions, created_at FROM agents ORDER BY name",
+    ).all<ManagedAgentRow>();
+    return Response.json({
+      devices: [],
+      managed_agents: results.map((a) => managedAgentJson(a)),
+      operations: [],
+    });
+  }
+
+  return null;
+};
+
+export interface ManagedAgentRow {
+  id: string;
+  name: string;
+  provider: string;
+  model: string | null;
+  display_name: string | null;
+  icon_url: string | null;
+  description: string;
+  active: number;
+  instructions: string | null;
+  created_at: string;
+}
+
+export function workerController(env: Env): unknown {
+  return {
+    id: "controller:workers-runtime",
+    name: "Switch Workers runtime",
+    description: "This Cloudflare Worker is where the agents run; there is no separate machine.",
+    kind: "daemon",
+    platform: null,
+    version: null,
+    state: "online",
+    last_seen_at: new Date().toISOString(),
+    connection: {
+      connected_at: new Date().toISOString(),
+      disconnected_at: null,
+      disconnect_reason: null,
+    },
+    status: null,
+    release: null,
+    assignment_revision: 1,
+    created_at: "2026-01-01T00:00:00Z",
+    revoked_at: null,
+    can_edit: false,
+    can_remove: false,
+    browser_sign_in: false,
+  };
+}
+
+export function managedAgentJson(a: ManagedAgentRow): unknown {
+  const created = a.created_at.includes("T") ? a.created_at : a.created_at.replace(" ", "T") + "Z";
+  return {
+    agent_id: a.id,
+    name: a.name,
+    display_name: a.display_name ?? null,
+    icon_url: a.icon_url ?? null,
+    description: a.description ?? "",
+    controller_id: "controller:workers-runtime",
+    controller_name: "Switch Workers runtime",
+    controller_kind: "daemon",
+    controller_state: "online",
+    desired_state: a.active === 1 ? "running" : "stopped",
+    revision: 1,
+    definition: {
+      provider: "workers-ai",
+      model: a.model ?? null,
+      instructions: a.instructions ?? "",
+      auto_mode: false,
+      auto_approve: false,
+      directory: null,
+      isolation: "shared",
+      advanced_config: {},
+    },
+    status: {
+      agent_id: a.id,
+      applied_revision: 1,
+      process: a.active === 1 ? "running" : "stopped",
+      attached: a.active === 1,
+      sessions: { active: 0, ids: [] },
+      restarts_10m: 0,
+      oom_kills: 0,
+      since: created,
+    },
+    created_at: created,
+    updated_at: created,
+    can_edit: true,
+    can_delete: true,
+  };
+}
+
+/** Run every due schedule: post its text and run its agents. Called from the cron trigger. */
+export async function runDueSchedules(env: Env, ctx: ExecutionContext): Promise<void> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const { results } = await env.DB.prepare(
+    "SELECT * FROM room_schedules WHERE paused = 0",
+  ).all<ScheduleRow>();
+  for (const s of results) {
+    const due =
+      (s.run_at !== null && Date.parse(s.run_at.replace(" ", "T") + (s.run_at.endsWith("Z") || s.run_at.includes("T") ? "" : "Z")) <= now.getTime()) ||
+      (s.next_run_at !== null && Date.parse(s.next_run_at) <= now.getTime());
+    if (!due) continue;
+    const agentIds = JSON.parse(s.agent_ids_json || "[]") as string[];
+    const { message } = await env.ROOMS.getByName(s.room_id).post("system", "schedule", s.text);
+    for (const agentId of agentIds) {
+      const agent = await env.DB.prepare(
+        "SELECT id, name, provider, model, instructions FROM agents WHERE id = ?1 AND active = 1",
+      )
+        .bind(agentId)
+        .first<{ id: string; name: string; provider: string; model: string | null; instructions: string | null }>();
+      if (!agent) continue;
+      ctx.waitUntil(
+        runAgent(env, s.room_id, { name: agent.name, provider: agent.provider, model: agent.model, instructions: agent.instructions ?? "" } satisfies AgentSpec, message.id),
+      );
+    }
+    let nextRun: string | null = null;
+    if (s.cron) {
+      try {
+        nextRun = nextCronRun(s.cron, now);
+      } catch {
+        nextRun = null;
+      }
+    }
+    // A one-off (run_at, no cron) is done once it fires.
+    await env.DB.prepare(
+      "UPDATE room_schedules SET last_run_at = ?1, next_run_at = ?2, run_at = CASE WHEN cron IS NULL THEN NULL ELSE run_at END WHERE id = ?3",
+    )
+      .bind(nowIso, nextRun, s.id)
+      .run();
+  }
+}
 
 // ── Session, activity and management stubs ───────────────────────────────────
 // Our agents run inside the Worker, not on a user's machine, so there are no

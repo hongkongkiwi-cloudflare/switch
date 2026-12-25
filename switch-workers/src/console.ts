@@ -9,6 +9,7 @@
 
 import { runAgent } from "./agents";
 import { bearerToken, secretsEqual } from "./lib";
+import { dispatchNewMessage } from "./agents";
 import { handleTier2 } from "./tier2";
 
 // ── Response builders (the tested surface) ───────────────────────────────────
@@ -20,11 +21,32 @@ export interface MessageRow {
   author_type: string;
   author: string;
   body: string;
+  thread_root_id?: string | null;
+  attachments_json?: string | null;
   created_at: string;
 }
 
-export function buildChatMessage(row: MessageRow): unknown {
+interface AttachmentMeta {
+  id: string;
+  name: string;
+  mime: string;
+  size: number;
+}
+
+export function buildChatMessage(row: MessageRow, baseUrl = ""): unknown {
   const kind = row.author_type === "agent" ? "agent" : row.author_type === "system" ? "system" : "human";
+  let attachments: unknown[] = [];
+  try {
+    attachments = (JSON.parse(row.attachments_json ?? "[]") as AttachmentMeta[]).map((a) => ({
+      uri: `${baseUrl}/chats/${row.room_id}/attachments/${a.id}`,
+      filename: a.name,
+      mimetype: a.mime,
+      size: a.size,
+      msgtype: a.mime.startsWith("image/") ? "m.image" : "m.file",
+    }));
+  } catch {
+    attachments = [];
+  }
   return {
     messageId: String(row.id),
     seq: row.seq ?? row.id,
@@ -40,8 +62,8 @@ export function buildChatMessage(row: MessageRow): unknown {
     source: "api",
     body: row.body,
     format: null,
-    threadRootId: null,
-    attachments: [],
+    threadRootId: row.thread_root_id ?? null,
+    attachments,
     clientTxn: null,
   };
 }
@@ -98,7 +120,7 @@ export function buildChatSummary(
   };
 }
 
-export function buildUserInfo(email: string): unknown {
+export function buildUserInfo(email: string): Record<string, unknown> {
   return {
     id: "user:manager",
     name: email.split("@")[0] || "manager",
@@ -189,7 +211,7 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
 
   if (path === "/auth/me" && method === "GET") {
     if (!(await consoleAuthorized(request, env, url))) return Response.json({ error: "unauthorized" }, { status: 401 });
-    return Response.json(buildUserInfo(env.CONSOLE_EMAIL ?? "manager@example.com"));
+    return Response.json({ ...buildUserInfo(env.CONSOLE_EMAIL ?? "manager@example.com"), has_password: true });
   }
 
   const needsAuth = !path.startsWith("/auth/");
@@ -202,7 +224,7 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
   }
 
   if (path === "/chats" && method === "GET") {
-    return Response.json(await listChats(env));
+    return Response.json({ chats: await listChats(env) });
   }
 
   if (path === "/chats/agent-candidates" && method === "GET") {
@@ -226,15 +248,33 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
       return Response.json(await messagePage(env, room, url));
     }
     if (suffix === "/messages" && method === "POST") {
-      const input = (await request.json()) as { body?: string; clientTxn?: string };
+      const input = (await request.json()) as {
+        body?: string;
+        clientTxn?: string;
+        threadRootId?: string | null;
+        uploadIds?: string[];
+        mentionAgentIds?: string[];
+        mentionAgentId?: string;
+      };
       if (!input.body?.trim()) return Response.json({ error: "body is required" }, { status: 400 });
+      const attachmentsJson = await attachmentMetadata(env, room.id, input.uploadIds ?? []);
       const { message, mentions } = await roomStub(env, room.id).post(
         "user",
         (env.CONSOLE_EMAIL ?? "manager@example.com").split("@")[0],
         input.body.trim(),
+        { threadRootId: input.threadRootId ?? null, attachmentsJson },
       );
-      if (mentions.length) ctx.waitUntil(runMentionedAgents(env, room.id, mentions, message.id));
-      return Response.json({ messages: [buildChatMessage(message)] }, { status: 201 });
+      // Explicit @mentions from the composer add to any the body text names.
+      const explicit = [...(input.mentionAgentIds ?? [])];
+      if (input.mentionAgentId) explicit.push(input.mentionAgentId);
+      const agentNames = await agentNamesForIds(env, explicit);
+      const allMentions = [...new Set([...mentions, ...agentNames])];
+      const author = (env.CONSOLE_EMAIL ?? "manager@example.com").split("@")[0];
+      ctx.waitUntil(
+        dispatchNewMessage(env, room.id, message, allMentions, "user", `${author}: ${message.body}`),
+      );
+      const response = Response.json({ messages: [buildChatMessage(message)] }, { status: 201 });
+      return response;
     }
     if (suffix === "/read" && method === "PUT") {
       const { seq } = (await request.json()) as { seq?: number };
@@ -273,6 +313,32 @@ async function activeAgents(env: Env): Promise<AgentLike[]> {
     "SELECT name, provider FROM agents WHERE active = 1 ORDER BY name",
   ).all<{ name: string; provider: string }>();
   return results;
+}
+
+/** Attachment rows for upload ids, as message metadata JSON. */
+async function attachmentMetadata(env: Env, roomId: string, uploadIds: string[]): Promise<string> {
+  if (uploadIds.length === 0) return "[]";
+  const rows: AttachmentMeta[] = [];
+  for (const uploadId of uploadIds) {
+    const row = await env.DB.prepare("SELECT id, name, mime, size FROM attachments WHERE id = ?1 AND room_id = ?2")
+      .bind(uploadId, roomId)
+      .first<AttachmentMeta>();
+    if (row) rows.push(row);
+  }
+  return JSON.stringify(rows);
+}
+
+async function agentNamesForIds(env: Env, agentIds: string[]): Promise<string[]> {
+  if (agentIds.length === 0) return [];
+  const names: string[] = [];
+  for (const agentId of agentIds) {
+    const id = agentId.startsWith("agent:") ? agentId.slice(6) : agentId;
+    const row = await env.DB.prepare("SELECT name FROM agents WHERE id = ?1 OR name = ?1")
+      .bind(id)
+      .first<{ name: string }>();
+    if (row) names.push(row.name);
+  }
+  return names;
 }
 
 async function listChats(env: Env): Promise<unknown[]> {
@@ -328,7 +394,7 @@ async function messagePage(env: Env, room: { id: string }, url: URL): Promise<un
   }
   params.push(limit + 1);
   const { results } = await env.DB.prepare(
-    `SELECT id, room_id, seq, author_type, author, body, created_at FROM messages ` +
+    `SELECT id, room_id, seq, author_type, author, body, thread_root_id, attachments_json, created_at FROM messages ` +
       `WHERE ${where} ORDER BY seq DESC LIMIT ?${params.length}`,
   )
     .bind(...params)
@@ -336,7 +402,7 @@ async function messagePage(env: Env, room: { id: string }, url: URL): Promise<un
   const hasMore = results.length > limit;
   const page = hasMore ? results.slice(0, limit) : results;
   return {
-    messages: page.reverse().map(buildChatMessage),
+    messages: page.reverse().map((r) => buildChatMessage(r)),
     headSeq: head?.s ?? 0,
     hasMore,
   };
@@ -344,21 +410,6 @@ async function messagePage(env: Env, room: { id: string }, url: URL): Promise<un
 
 // ── Mentions (Console sends can summon agents too) ───────────────────────────
 
-export async function runMentionedAgents(
-  env: Env,
-  roomId: string,
-  mentions: string[],
-  sinceMessageId: number,
-): Promise<void> {
-  const { results: agents } = await env.DB.prepare(
-    "SELECT name, provider, model, instructions FROM agents WHERE active = 1",
-  ).all<{ name: string; provider: string; model: string | null; instructions: string }>();
-  for (const agent of agents) {
-    if (mentions.includes(agent.name.toLowerCase())) {
-      await runAgent(env, roomId, agent, sinceMessageId);
-    }
-  }
-}
 
 // ── Room access for handlers above ───────────────────────────────────────────
 

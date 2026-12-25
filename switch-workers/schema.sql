@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS messages (
   author_type TEXT NOT NULL CHECK (author_type IN ('user', 'agent', 'system')),
   author TEXT NOT NULL,
   body TEXT NOT NULL,
+  thread_root_id TEXT,
+  attachments_json TEXT NOT NULL DEFAULT '[]',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_messages_room ON messages(room_id, id);
@@ -111,4 +113,34 @@ CREATE TABLE IF NOT EXISTS room_skills (
   room_id TEXT NOT NULL REFERENCES rooms(id),
   skill_id TEXT NOT NULL REFERENCES skills(id),
   PRIMARY KEY (room_id, skill_id)
+);
+
+-- Schedules, attachments and workspace settings.
+CREATE TABLE IF NOT EXISTS attachments (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL DEFAULT 'application/octet-stream',
+  size INTEGER NOT NULL DEFAULT 0,
+  bytes BLOB NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS room_schedules (
+  id TEXT PRIMARY KEY,
+  room_id TEXT NOT NULL REFERENCES rooms(id),
+  agent_ids_json TEXT NOT NULL DEFAULT '[]',
+  text TEXT NOT NULL,
+  cron TEXT,
+  run_at TEXT,
+  timezone TEXT NOT NULL DEFAULT 'UTC',
+  paused INTEGER NOT NULL DEFAULT 0,
+  next_run_at TEXT,
+  last_run_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS workspace_settings (
+  key TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL
 );
