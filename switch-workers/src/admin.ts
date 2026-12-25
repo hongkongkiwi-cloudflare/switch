@@ -354,8 +354,26 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
   }
 
   if (path === "/feature-flags" && method === "GET") {
-    // Every flag reads as off; this build gates nothing behind a flag.
-    return Response.json({ flags: [] });
+    // Every flag Console asks for, with what this server can back: the
+    // cloud ones stay off — there is no Switch Cloud here — the rest are
+    // real features this build serves.
+    const on = (key: string) => ({ key, enabled: true });
+    return Response.json({
+      flags: [
+        on("agent_chats"),
+        on("group_chats"),
+        on("agent_management"),
+        on("agent_secrets"),
+        on("decision_routing"),
+        on("skills"),
+        on("custom_connectors"),
+        on("service_connections"),
+        on("local_apps"),
+        on("additional_agent_providers"),
+        { key: "switch_cloud", enabled: false },
+        { key: "hosted_agents", enabled: false },
+      ],
+    });
   }
 
   if (path === "/support/requests" && method === "POST") {

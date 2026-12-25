@@ -126,6 +126,15 @@ match.
 - [x] Skills: `remove-from-workspace` (real delete with counts),
       `reimport` refused with a disclosed reason (no connector runtime);
       `removal-preview` existed
+- [x] `/feature-flags` answers every flag Console reads: the features this
+      build serves are on (`agent_chats`, `group_chats`, `agent_management`,
+      `agent_secrets`, `decision_routing`, `skills`, `custom_connectors`,
+      `service_connections`, `local_apps`, `additional_agent_providers`);
+      the Switch Cloud ones stay off — there is no cloud here
+- [x] Schedules run in the schedule's timezone (IANA, via Intl; DST
+      resolved by double offset check), UTC fallback when absent
+- [x] Agent detail lists rooms by explicit membership **plus** rooms with
+      no explicit members — the same fallback /chats uses
 - [x] `/rooms/template-schema` (JSON Schema for the params editor) and
       `GET /rooms/:id/yaml` (room + agents exported as YAML)
 - [x] Browser handoff: `POST /auth/handoff` mints a one-time code (in the

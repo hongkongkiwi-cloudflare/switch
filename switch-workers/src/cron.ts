@@ -1,7 +1,9 @@
 // A five-field cron matcher (minute, hour, day-of-month, month, day-of-week)
 // with `*`, lists, ranges and `*/n` steps — enough for what room schedules
-// use. Rules are evaluated in UTC; a schedule's timezone is stored and shown
-// but not applied (disclosed in the README).
+// use. Rules evaluate against the schedule's timezone (IANA name) via
+// Intl: wall-clock fields are matched on the local timeline and resolved
+// back to UTC instants, so a `9:00` rule fires at 9:00 local, DST shifts
+// included (offset resolved twice around the boundary).
 
 export interface CronFields {
   minutes: Set<number>;
@@ -56,15 +58,69 @@ export function cronMatches(fields: CronFields, d: Date): boolean {
   return domOk && dowOk;
 }
 
-/** The next UTC minute at or after `from` (exclusive) the rule fires, ISO 8601; null after ~2 years of looking. */
-export function nextCronRun(rule: string, from: Date): string | null {
+/** The local wall-clock fields of `instant` in `timeZone`, as a pseudo-UTC
+ * date whose UTC getters read the wall clock (so cronMatches works on it). */
+function wallClock(instant: Date, timeZone: string): Date | null {
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric", month: "2-digit", day: "2-digit",
+      hour: "2-digit", minute: "2-digit", second: "2-digit",
+      hourCycle: "h23",
+    });
+    const parts = Object.fromEntries(
+      fmt.formatToParts(instant).map((p) => [p.type, p.value]),
+    ) as Record<string, string>;
+    const pseudo = new Date(0);
+    pseudo.setUTCFullYear(
+      Number(parts.year), Number(parts.month) - 1, Number(parts.day),
+    );
+    pseudo.setUTCHours(Number(parts.hour), Number(parts.minute), Number(parts.second), 0);
+    return pseudo;
+  } catch {
+    return null; // unknown IANA timezone
+  }
+}
+
+/** The UTC instant whose wall clock in `timeZone` is the pseudo date `wall`. */
+function wallToInstant(wall: Date, timeZone: string): Date {
+  const guess = new Date(wall.getTime());
+  for (let i = 0; i < 2; i++) {
+    const asWall = wallClock(guess, timeZone);
+    if (!asWall) return guess;
+    const drift = wall.getTime() - asWall.getTime();
+    if (drift === 0) return guess;
+    guess.setTime(guess.getTime() + drift);
+  }
+  return guess;
+}
+
+/** The next minute at or after `from` (exclusive) the rule fires in
+ * `timeZone` (IANA name; UTC when absent or unknown), ISO 8601; null after
+ * ~2 years of looking. */
+export function nextCronRun(rule: string, from: Date, timeZone?: string | null): string | null {
   const fields = parseCron(rule);
-  const d = new Date(from.getTime());
-  d.setUTCSeconds(0, 0);
-  d.setUTCMinutes(d.getUTCMinutes() + 1);
-  for (let i = 0; i < 366 * 24 * 60; i++) {
-    if (cronMatches(fields, d)) return d.toISOString();
+  if (!timeZone || timeZone === "UTC" || timeZone === "Etc/UTC") {
+    const d = new Date(from.getTime());
+    d.setUTCSeconds(0, 0);
     d.setUTCMinutes(d.getUTCMinutes() + 1);
+    for (let i = 0; i < 366 * 24 * 60; i++) {
+      if (cronMatches(fields, d)) return d.toISOString();
+      d.setUTCMinutes(d.getUTCMinutes() + 1);
+    }
+    return null;
+  }
+  // Match on the wall clock, stepping local minutes on a pseudo-UTC
+  // timeline, then resolve each hit to a real UTC instant.
+  let wall = wallClock(from, timeZone);
+  if (!wall) return nextCronRun(rule, from); // unknown timezone: evaluate in UTC
+  wall.setUTCSeconds(0, 0);
+  wall.setUTCMinutes(wall.getUTCMinutes() + 1);
+  for (let i = 0; i < 366 * 24 * 60; i++) {
+    if (cronMatches(fields, wall)) {
+      return wallToInstant(new Date(wall.getTime()), timeZone).toISOString();
+    }
+    wall.setUTCMinutes(wall.getUTCMinutes() + 1);
   }
   return null;
 }

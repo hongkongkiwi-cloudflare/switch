@@ -565,7 +565,10 @@ const agentRoutes: Handler = async (request, env, _url, method, path) => {
 
     if (!sub && method === "GET") {
       const { results } = await env.DB.prepare(
-        "SELECT r.id AS room_id, r.name AS room_name, r.archived FROM room_agents ra JOIN rooms r ON r.id = ra.room_id WHERE ra.agent_id = ?1",
+        "SELECT r.id AS room_id, r.name AS room_name, r.archived FROM rooms r " +
+          "WHERE r.id IN (SELECT room_id FROM room_agents WHERE agent_id = ?1) " +
+          "OR NOT EXISTS (SELECT 1 FROM room_agents ra WHERE ra.room_id = r.id) " +
+          "ORDER BY r.created_at",
       )
         .bind(agent.id)
         .all<{ room_id: string; room_name: string; archived: number }>();
@@ -1097,7 +1100,7 @@ const runtimeRoutes: Handler = async (request, env, url, method, path) => {
       let nextRun: string | null = null;
       if (body.cron) {
         try {
-          nextRun = nextCronRun(body.cron, new Date());
+          nextRun = nextCronRun(body.cron, new Date(), body.timezone ?? null);
         } catch (error) {
           return Response.json(
             { error: `bad cron: ${error instanceof Error ? error.message : String(error)}` },
@@ -1148,7 +1151,7 @@ const runtimeRoutes: Handler = async (request, env, url, method, path) => {
       let nextRun: string | null = null;
       if (body.cron) {
         try {
-          nextRun = nextCronRun(body.cron, new Date());
+          nextRun = nextCronRun(body.cron, new Date(), body.timezone ?? null);
         } catch (error) {
           return Response.json(
             { error: `bad cron: ${error instanceof Error ? error.message : String(error)}` },
@@ -1485,7 +1488,7 @@ export async function runDueSchedules(env: Env, ctx: ExecutionContext): Promise<
     let nextRun: string | null = null;
     if (s.cron) {
       try {
-        nextRun = nextCronRun(s.cron, now);
+        nextRun = nextCronRun(s.cron, now, s.timezone);
       } catch {
         nextRun = null;
       }
