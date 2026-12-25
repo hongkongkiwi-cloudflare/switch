@@ -8,7 +8,6 @@
   "name": "switch-workers",
   "main": "src/index.ts",
   "compatibility_date": "2026-01-15",
-  "account_id": "c485cbb98b83278088cdc77a14a5168d",
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 
   "d1_databases": [

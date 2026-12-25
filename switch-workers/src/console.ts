@@ -1,0 +1,435 @@
+// Switch Console compatibility — the /chats gateway contract subset.
+//
+// Responses here are built by `buildChatMessage` / `buildChatSummary` /
+// `buildUserInfo`, which the contract tests parse with upstream's own zod
+// schemas (switch-client). If those parse, Console accepts the answers.
+//
+// This module deliberately imports nothing from `cloudflare:workers` so the
+// builders stay unit-testable outside workerd.
+
+import { runAgent } from "./agents";
+import { bearerToken, secretsEqual } from "./lib";
+
+// ── Response builders (the tested surface) ───────────────────────────────────
+
+export interface MessageRow {
+  id: number;
+  room_id: string;
+  seq: number | null;
+  author_type: string;
+  author: string;
+  body: string;
+  created_at: string;
+}
+
+export function buildChatMessage(row: MessageRow): unknown {
+  const kind = row.author_type === "agent" ? "agent" : row.author_type === "system" ? "system" : "human";
+  return {
+    messageId: String(row.id),
+    seq: row.seq ?? row.id,
+    roomId: row.room_id,
+    sentAt: new Date(row.created_at.replace(" ", "T") + "Z").toISOString(),
+    sender: {
+      clientId: row.author,
+      name: row.author,
+      kind,
+      agentId: kind === "agent" ? `agent:${row.author}` : null,
+      userId: kind === "human" ? `user:${row.author}` : null,
+    },
+    source: "api",
+    body: row.body,
+    format: null,
+    threadRootId: null,
+    attachments: [],
+    clientTxn: null,
+  };
+}
+
+export interface AgentLike {
+  name: string;
+  provider?: string | null;
+}
+
+export function buildChatAgents(agents: AgentLike[]): unknown[] {
+  return agents.map((agent) => ({
+    id: `agent:${agent.name}`,
+    name: agent.name,
+    displayName: null,
+    iconUrl: null,
+    provider: agent.provider ?? null,
+  }));
+}
+
+export interface RoomSummaryRow {
+  id: string;
+  name: string;
+  created_at: string;
+}
+
+export function buildChatSummary(
+  room: RoomSummaryRow,
+  agents: AgentLike[],
+  last: { seq: number; sent_at: string; preview: string; sender: string } | null,
+  unreadCount: number,
+  memberCount = 1,
+): unknown {
+  return {
+    roomId: room.id,
+    name: room.name,
+    channelType: "channel_public",
+    bridgeType: null,
+    channelName: null,
+    agents: buildChatAgents(agents),
+    canManage: true,
+    canAddMembers: true,
+    ownsAgent: false,
+    memberUserIds: ["user:manager"],
+    memberCount,
+    unreadCount,
+    lastMessage: last
+      ? {
+          seq: last.seq,
+          sentAt: new Date(last.sent_at.replace(" ", "T") + "Z").toISOString(),
+          preview: last.preview.slice(0, 200),
+          senderName: last.sender,
+        }
+      : null,
+  };
+}
+
+export function buildUserInfo(email: string): unknown {
+  return {
+    id: "user:manager",
+    name: email.split("@")[0] || "manager",
+    email,
+    role: "admin",
+    created_at: "2026-01-01T00:00:00Z",
+  };
+}
+
+// ── Sessions ─────────────────────────────────────────────────────────────────
+
+const COOKIE = "sw_session";
+
+async function sessionKey(env: Env): Promise<string> {
+  // Any stable secret works to sign session cookies; fall back to ADMIN_TOKEN.
+  return env.SESSION_KEY ?? env.ADMIN_TOKEN ?? "";
+}
+
+async function mintCookie(env: Env): Promise<string> {
+  const exp = Date.now() + 30 * 24 * 3600 * 1000;
+  const key = await sessionKey(env);
+  const mac = await hmacHex(key, String(exp));
+  return `${exp}.${mac}`;
+}
+
+async function cookieValid(env: Env, cookie: string | null): Promise<boolean> {
+  if (!cookie) return false;
+  const [expStr, mac] = cookie.split(".");
+  const exp = Number(expStr);
+  if (!expStr || !mac || !Number.isFinite(exp) || exp < Date.now()) return false;
+  return secretsEqual(await hmacHex(await sessionKey(env), expStr), mac);
+}
+
+async function hmacHex(key: string, message: string): Promise<string> {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(message));
+  return [...new Uint8Array(mac)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function readCookie(request: Request): string | null {
+  const header = request.headers.get("cookie") ?? "";
+  const match = header.split(/;\s*/).find((part) => part.startsWith(`${COOKIE}=`));
+  return match ? decodeURIComponent(match.slice(COOKIE.length + 1)) : null;
+}
+
+/** Console routes accept the session cookie or our ACCESS_TOKEN (for curl/tests). */
+export async function consoleAuthorized(request: Request, env: Env, url: URL): Promise<boolean> {
+  if (await cookieValid(env, readCookie(request))) return true;
+  if (env.ACCESS_TOKEN) return secretsEqual(bearerToken(request, url), env.ACCESS_TOKEN);
+  return false;
+}
+
+// ── Route handling ───────────────────────────────────────────────────────────
+
+export async function handleConsole(request: Request, env: Env, ctx: ExecutionContext): Promise<Response | null> {
+  const url = new URL(request.url);
+  // Console may talk to a /gateway-prefixed base; accept both.
+  const path = url.pathname.replace(/^\/gateway(?=\/)/, "");
+  const method = request.method;
+
+  if (path === "/auth/login" && method === "POST") {
+    const { email, password } = (await request.json()) as { email?: string; password?: string };
+    const emailOk = env.CONSOLE_EMAIL ? await secretsEqual(email ?? "", env.CONSOLE_EMAIL) : false;
+    const passwordOk = env.CONSOLE_PASSWORD ? await secretsEqual(password ?? "", env.CONSOLE_PASSWORD) : false;
+    if (!emailOk || !passwordOk || !env.CONSOLE_EMAIL) {
+      return Response.json({ error: "invalid credentials" }, { status: 401 });
+    }
+    const cookie = await mintCookie(env);
+    const response = Response.json(buildUserInfo(env.CONSOLE_EMAIL));
+    response.headers.append(
+      "set-cookie",
+      `${COOKIE}=${encodeURIComponent(cookie)}; HttpOnly; Secure; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax`,
+    );
+    return response;
+  }
+
+  if (path === "/auth/logout" && method === "POST") {
+    const response = Response.json({ end_session_url: null, notice: null });
+    response.headers.append("set-cookie", `${COOKIE}=; HttpOnly; Secure; Path=/; Max-Age=0; SameSite=Lax`);
+    return response;
+  }
+
+  if (path === "/auth/me" && method === "GET") {
+    if (!(await consoleAuthorized(request, env, url))) return Response.json({ error: "unauthorized" }, { status: 401 });
+    return Response.json(buildUserInfo(env.CONSOLE_EMAIL ?? "manager@example.com"));
+  }
+
+  const needsAuth = !path.startsWith("/auth/");
+  if (needsAuth && !(await consoleAuthorized(request, env, url))) {
+    return Response.json({ error: "unauthorized" }, { status: 401 });
+  }
+
+  if (path === "/chats/events" && method === "GET") {
+    return chatsEventsStream(request, env);
+  }
+
+  if (path === "/chats" && method === "GET") {
+    return Response.json(await listChats(env));
+  }
+
+  const roomMatch = /^\/chats\/([^/]+)(\/messages|\/read|\/agents)?$/.exec(path);
+  if (roomMatch) {
+    const roomId = decodeURIComponent(roomMatch[1]);
+    const room = await env.DB.prepare("SELECT id, name, created_at FROM rooms WHERE id = ?1")
+      .bind(roomId)
+      .first<{ id: string; name: string; created_at: string }>();
+    if (!room) return Response.json({ error: "chat not found" }, { status: 404 });
+    const suffix = roomMatch[2];
+
+    if (!suffix && method === "GET") {
+      return Response.json(await buildSummaryFor(env, room));
+    }
+    if (suffix === "/messages" && method === "GET") {
+      return Response.json(await messagePage(env, room, url));
+    }
+    if (suffix === "/messages" && method === "POST") {
+      const input = (await request.json()) as { body?: string; clientTxn?: string };
+      if (!input.body?.trim()) return Response.json({ error: "body is required" }, { status: 400 });
+      const { message, mentions } = await roomStub(env, room.id).post(
+        "user",
+        (env.CONSOLE_EMAIL ?? "manager@example.com").split("@")[0],
+        input.body.trim(),
+      );
+      if (mentions.length) ctx.waitUntil(runMentionedAgents(env, room.id, mentions, message.id));
+      return Response.json({ messages: [buildChatMessage(message)] }, { status: 201 });
+    }
+    if (suffix === "/read" && method === "PUT") {
+      const { seq } = (await request.json()) as { seq?: number };
+      if (typeof seq !== "number") return Response.json({ error: "seq required" }, { status: 400 });
+      await env.DB.prepare(
+        "INSERT INTO room_reads (room_id, read_seq) VALUES (?1, ?2) " +
+          "ON CONFLICT (room_id) DO UPDATE SET read_seq = MAX(read_seq, excluded.read_seq)",
+      )
+        .bind(room.id, seq)
+        .run();
+      return Response.json({ ok: true });
+    }
+  }
+
+  // Startup probes Console may make before its features exist here: answer
+  // with empty collections so the app renders instead of erroring.
+  if (
+    method === "GET" &&
+    /^\/(workspace|management|templates|skills|connectors|plugins|resources|agent-directory|decision-routing)/.test(path)
+  ) {
+    return Response.json([]);
+  }
+
+  return null; // Not a Console route — let the main router try.
+}
+
+// ── Chat queries ─────────────────────────────────────────────────────────────
+
+async function activeAgents(env: Env): Promise<AgentLike[]> {
+  const { results } = await env.DB.prepare(
+    "SELECT name, provider FROM agents WHERE active = 1 ORDER BY name",
+  ).all<{ name: string; provider: string }>();
+  return results;
+}
+
+async function listChats(env: Env): Promise<unknown[]> {
+  const { results: rooms } = await env.DB.prepare(
+    "SELECT id, name, created_at FROM rooms ORDER BY created_at",
+  ).all<{ id: string; name: string; created_at: string }>();
+  const chats: unknown[] = [];
+  for (const room of rooms) {
+    chats.push(await buildSummaryFor(env, room));
+  }
+  return chats;
+}
+
+async function buildSummaryFor(
+  env: Env,
+  room: { id: string; name: string; created_at: string },
+): Promise<unknown> {
+  const last = await env.DB.prepare(
+    "SELECT seq, created_at AS sent_at, body, author FROM messages " +
+      "WHERE room_id = ?1 AND author_type != 'system' ORDER BY seq DESC LIMIT 1",
+  )
+    .bind(room.id)
+    .first<{ seq: number; sent_at: string; body: string; author: string }>();
+  const read = await env.DB.prepare("SELECT read_seq FROM room_reads WHERE room_id = ?1")
+    .bind(room.id)
+    .first<{ read_seq: number }>();
+  const unread = await env.DB.prepare(
+    "SELECT COUNT(*) AS c FROM messages WHERE room_id = ?1 AND seq > ?2 AND author_type = 'agent'",
+  )
+    .bind(room.id, read?.read_seq ?? 0)
+    .first<{ c: number }>();
+  return buildChatSummary(
+    room,
+    await activeAgents(env),
+    last
+      ? { seq: last.seq, sent_at: last.sent_at, preview: last.body, sender: last.author }
+      : null,
+    unread?.c ?? 0,
+  );
+}
+
+async function messagePage(env: Env, room: { id: string }, url: URL): Promise<unknown> {
+  const before = url.searchParams.get("before");
+  const limit = Math.min(Number(url.searchParams.get("limit") ?? 50), 200);
+  const head = await env.DB.prepare("SELECT MAX(seq) AS s FROM messages WHERE room_id = ?1")
+    .bind(room.id)
+    .first<{ s: number | null }>();
+  const params: (string | number)[] = [room.id];
+  let where = "room_id = ?1";
+  if (before) {
+    params.push(Number(before));
+    where += ` AND seq < ?${params.length}`;
+  }
+  params.push(limit + 1);
+  const { results } = await env.DB.prepare(
+    `SELECT id, room_id, seq, author_type, author, body, created_at FROM messages ` +
+      `WHERE ${where} ORDER BY seq DESC LIMIT ?${params.length}`,
+  )
+    .bind(...params)
+    .all<MessageRow>();
+  const hasMore = results.length > limit;
+  const page = hasMore ? results.slice(0, limit) : results;
+  return {
+    messages: page.reverse().map(buildChatMessage),
+    headSeq: head?.s ?? 0,
+    hasMore,
+  };
+}
+
+// ── Mentions (Console sends can summon agents too) ───────────────────────────
+
+export async function runMentionedAgents(
+  env: Env,
+  roomId: string,
+  mentions: string[],
+  sinceMessageId: number,
+): Promise<void> {
+  const { results: agents } = await env.DB.prepare(
+    "SELECT name, provider, model, instructions FROM agents WHERE active = 1",
+  ).all<{ name: string; provider: string; model: string | null; instructions: string }>();
+  for (const agent of agents) {
+    if (mentions.includes(agent.name.toLowerCase())) {
+      await runAgent(env, roomId, agent, sinceMessageId);
+    }
+  }
+}
+
+// ── Room access for handlers above ───────────────────────────────────────────
+
+function roomStub(env: Env, roomId: string): DurableObjectStub<import("./room").RoomDO> {
+  return env.ROOMS.getByName(roomId);
+}
+
+// ── The SSE cursor stream ────────────────────────────────────────────────────
+
+const POLL_MS = 1_500;
+const PING_MS = 15_000;
+
+export async function chatsEventsStream(request: Request, env: Env): Promise<Response> {
+  const url = new URL(request.url);
+  const after = new Map<string, number>();
+  const raw = url.searchParams.get("after");
+  if (raw) {
+    for (const part of raw.split(",")) {
+      const [roomId, seqStr] = part.split(":");
+      const seq = Number(seqStr);
+      if (roomId && Number.isFinite(seq)) after.set(roomId, seq);
+    }
+  }
+
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    async start(controller) {
+      let closed = false;
+      request.signal.addEventListener("abort", () => {
+        closed = true;
+      });
+      const send = (event: string, data: unknown) => {
+        if (!closed) controller.enqueue(encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+      };
+      const ping = () => {
+        if (!closed) controller.enqueue(encoder.encode(`: ping\n\n`));
+      };
+
+      try {
+        const cursors = after;
+        let lastPing = Date.now();
+        send("ready", {});
+
+        while (!closed && !request.signal.aborted) {
+          const { results: rooms } = await env.DB.prepare(
+            "SELECT id, name, created_at FROM rooms ORDER BY created_at",
+          ).all<{ id: string; name: string; created_at: string }>();
+          for (const room of rooms) {
+            if (!cursors.has(room.id)) {
+              cursors.set(room.id, 0);
+              send("chat", await buildSummaryFor(env, room));
+            }
+            const cursor = cursors.get(room.id) ?? 0;
+            const { results } = await env.DB.prepare(
+              "SELECT id, room_id, seq, author_type, author, body, created_at FROM messages " +
+                "WHERE room_id = ?1 AND seq > ?2 ORDER BY seq LIMIT 100",
+            )
+              .bind(room.id, cursor)
+              .all<MessageRow>();
+            for (const row of results) {
+              send("message", buildChatMessage(row));
+              cursors.set(room.id, row.seq ?? row.id);
+            }
+          }
+          if (Date.now() - lastPing > PING_MS) {
+            ping();
+            lastPing = Date.now();
+          }
+          await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        }
+      } finally {
+        controller.close();
+      }
+    },
+  });
+
+  return new Response(stream, {
+    headers: {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      connection: "keep-alive",
+      "x-accel-buffering": "no",
+    },
+  });
+}

@@ -55,12 +55,12 @@ npm test
 npm run deploy
 ```
 
-Schema upgrades for an existing database: apply files in `migrations/`
-(`wrangler d1 execute switch-db --remote --file migrations/0002-agent-provider.sql`).
+Schema upgrades for an existing database: apply files in `migrations/`.
 
-Live deployment: `https://switch-workers.andy-c48.workers.dev` (account Andy
-Personal). Tokens used there were generated locally; rotate via
-`wrangler secret put` whenever you like.
+Console connects with the same URL it would use for any Switch server (the
+`/chats` gateway contract); sign in with the `CONSOLE_EMAIL` /
+`CONSOLE_PASSWORD` secrets. Tokens used on a live deployment are generated
+locally; rotate via `wrangler secret put` whenever you like.
 
 ## API
 

@@ -18,14 +18,11 @@
 // sync and agents' answers reach the chat that asked.
 
 import { verifyCfAccess } from "./access";
+import { handleConsole } from "./console";
+import { mirrorToChats, postToRoom, runAgent } from "./agents";
 import {
   bearerToken,
-  buildAnthropicRequest,
-  buildOpenAIRequest,
-  buildTranscript,
-  extractAnthropicReply,
   extractMentions,
-  extractOpenAIReply,
   parseSlackEvent,
   parseTelegramUpdate,
   secretsEqual,
@@ -41,6 +38,9 @@ declare global {
   interface Env {
     ADMIN_TOKEN?: string;
     ACCESS_TOKEN?: string;
+    CONSOLE_EMAIL?: string;
+    CONSOLE_PASSWORD?: string;
+    SESSION_KEY?: string;
     TELEGRAM_SECRET?: string;
     TELEGRAM_BOT_TOKEN?: string;
     SLACK_SIGNING_SECRET?: string;
@@ -78,6 +78,9 @@ export default {
     try {
       const denied = await verifyCfAccess(request, env.CF_ACCESS_TEAM, env.CF_ACCESS_AUD);
       if (denied) return denied;
+      // Console's /chats gateway contract takes precedence over the local API.
+      const consoleResponse = await handleConsole(request, env, ctx);
+      if (consoleResponse) return consoleResponse;
       return await route(request, env, ctx);
     } catch (error) {
       return Response.json(
@@ -265,138 +268,15 @@ async function postAndRunAgents(
     ).all<AgentRow>();
     for (const agent of agents) {
       if (!mentions.includes(agent.name.toLowerCase())) continue;
-      ctx.waitUntil(
-        runAgent(env, room, agent, message.id)
-          .then((reply) => (reply ? postToRoom(env, room.id, "agent", agent.name, reply) : null))
-          .catch((error) =>
-            postToRoom(
-              env,
-              room.id,
-              "system",
-              "switch",
-              `agent ${agent.name} failed: ${error instanceof Error ? error.message : String(error)}`,
-            ),
-          ),
-      );
+      // runAgent posts the reply (and any failure notice) itself, then mirrors
+      // it to linked chats; agent replies never trigger further runs.
+      ctx.waitUntil(runAgent(env, room.id, agent, message.id));
     }
   }
   return Response.json({ message, mentions }, { status: 201 });
 }
 
-async function runAgent(env: Env, room: RoomRow, agent: AgentRow, sinceMessageId: number): Promise<string> {
-  const { results } = await env.DB.prepare(
-    "SELECT author_type, author, body FROM messages WHERE room_id = ?1 AND id <= ?2 " +
-      "ORDER BY id DESC LIMIT 20",
-  )
-    .bind(room.id, sinceMessageId)
-    .all<{ author_type: string; author: string; body: string }>();
-  const transcript = buildTranscript(results.reverse());
-
-  const provider = agent.provider || "workers-ai";
-  if (provider === "anthropic") {
-    if (!env.ANTHROPIC_API_KEY) throw new Error("ANTHROPIC_API_KEY not set");
-    if (!agent.model) throw new Error("anthropic agent needs a model");
-    const request = buildAnthropicRequest({
-      apiKey: env.ANTHROPIC_API_KEY,
-      model: agent.model,
-      system: agent.instructions,
-      transcript,
-      agentName: agent.name,
-    });
-    const response = await fetch(request.url, { method: "POST", headers: request.headers, body: request.body });
-    const reply = extractAnthropicReply(await response.json());
-    if (!reply) throw new Error("anthropic returned no content");
-    await mirrorAgentReply(env, room.id, agent.name, reply);
-    return reply;
-  }
-
-  if (provider === "openai" || provider === "openai-compatible") {
-    if (!env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY not set");
-    if (!agent.model) throw new Error("openai agent needs a model");
-    const request = buildOpenAIRequest({
-      baseUrl: env.OPENAI_BASE_URL ?? null,
-      apiKey: env.OPENAI_API_KEY,
-      model: agent.model,
-      system: agent.instructions,
-      transcript,
-      agentName: agent.name,
-    });
-    const response = await fetch(request.url, { method: "POST", headers: request.headers, body: request.body });
-    const reply = extractOpenAIReply(await response.json());
-    if (!reply) throw new Error("openai returned no content");
-    await mirrorAgentReply(env, room.id, agent.name, reply);
-    return reply;
-  }
-
-  // workers-ai (default)
-  const result = await env.AI.run(env.DEFAULT_MODEL, {
-    messages: [
-      {
-        role: "system",
-        content:
-          `${agent.instructions}\nYou are "${agent.name}", one teammate among several in a shared ` +
-          `room. Reply as a single short message. Never mention other agents.`,
-      },
-      { role: "user", content: `Recent room history:\n${transcript}\n\nReply as ${agent.name}.` },
-    ],
-  });
-  const reply = typeof result === "object" && result && "response" in result ? String(result.response).trim() : "";
-  if (!reply) throw new Error("workers-ai returned no content");
-  await mirrorAgentReply(env, room.id, agent.name, reply);
-  return reply;
-}
-
-async function mirrorAgentReply(env: Env, roomId: string, agentName: string, reply: string): Promise<void> {
-  await mirrorToChats(env, roomId, `${agentName}: ${reply}`, undefined);
-}
-
-/** Post through the room's single-writer DO. */
-function postToRoom(
-  env: Env,
-  roomId: string,
-  authorType: "user" | "agent" | "system",
-  author: string,
-  body: string,
-): Promise<unknown> {
-  return roomStub(env, roomId).post(authorType, author, body);
-}
-
 /** Send a message to every chat linked to the room except `originProvider`. */
-async function mirrorToChats(
-  env: Env,
-  roomId: string,
-  text: string,
-  originProvider?: string,
-): Promise<void> {
-  if (!env.TELEGRAM_BOT_TOKEN && !env.SLACK_BOT_TOKEN) return;
-  const { results } = await env.DB.prepare(
-    "SELECT provider, external_id FROM room_links WHERE room_id = ?1",
-  )
-    .bind(roomId)
-    .all<{ provider: string; external_id: string }>();
-  for (const link of results) {
-    if (link.provider === originProvider) continue;
-    try {
-      if (link.provider === "telegram" && env.TELEGRAM_BOT_TOKEN) {
-        await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ chat_id: link.external_id, text }),
-        });
-      } else if (link.provider === "slack" && env.SLACK_BOT_TOKEN) {
-        await fetch("https://slack.com/api/chat.postMessage", {
-          method: "POST",
-          headers: { authorization: `Bearer ${env.SLACK_BOT_TOKEN}`, "content-type": "application/json" },
-          body: JSON.stringify({ channel: link.external_id, text }),
-        });
-      }
-    } catch {
-      // Mirroring is best-effort; a dead chat must not break the room.
-    }
-  }
-}
-
-// ── Auth ─────────────────────────────────────────────────────────────────────
 
 /** ACCESS_TOKEN gates reads/posts/WS; unset means open (dev) mode. */
 async function isAuthorized(request: Request, env: Env, url: URL): Promise<boolean> {

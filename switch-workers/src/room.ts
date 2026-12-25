@@ -10,7 +10,8 @@ import { extractMentions } from "./lib";
 interface ChatMessage {
   id: number;
   room_id: string;
-  author_type: "user" | "agent" | "system";
+  seq: number | null;
+  author_type: string;
   author: string;
   body: string;
   created_at: string;
@@ -32,17 +33,36 @@ export class RoomDO extends DurableObject<Env> {
   ): Promise<PostedMessage> {
     const roomId = this.ctx.id.name;
     if (!roomId) throw new Error("RoomDO must be addressed by name (the room id)");
+    const seq = await this.nextSeq();
     const result = await this.env.DB.prepare(
-      "INSERT INTO messages (room_id, author_type, author, body) VALUES (?1, ?2, ?3, ?4) " +
-        "RETURNING id, room_id, author_type, author, body, created_at",
+      "INSERT INTO messages (room_id, seq, author_type, author, body) VALUES (?1, ?2, ?3, ?4, ?5) " +
+        "RETURNING id, room_id, seq, author_type, author, body, created_at",
     )
-      .bind(roomId, authorType, author, body)
+      .bind(roomId, seq, authorType, author, body)
       .first<ChatMessage>();
     if (!result) throw new Error("message insert returned no row");
 
     const mentions = extractMentions(body);
     this.broadcast({ type: "message", message: result });
     return { message: result, mentions };
+  }
+
+  /** Per-room monotonic sequence. Persisted in DO storage before use so a
+   * crash can never reuse one (gaps are fine; Console only needs monotonic). */
+  private async nextSeq(): Promise<number> {
+    const roomId = this.ctx.id.name;
+    if (!roomId) throw new Error("RoomDO must be addressed by name (the room id)");
+    const current = await this.ctx.storage.get<number>("seq");
+    if (current !== undefined) {
+      await this.ctx.storage.put("seq", current + 1);
+      return current + 1;
+    }
+    const row = await this.env.DB.prepare("SELECT MAX(seq) AS s FROM messages WHERE room_id = ?1")
+      .bind(roomId)
+      .first<{ s: number | null }>();
+    const next = (row?.s ?? 0) + 1;
+    await this.ctx.storage.put("seq", next);
+    return next;
   }
 
   /** WebSocket upgrade. Clients then receive { type: "message", message } events. */
