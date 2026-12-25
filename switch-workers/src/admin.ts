@@ -248,7 +248,10 @@ function disclosed(status: number, error: string, detail?: string): Response {
 
 export const adminRoutes: Handler = async (request, env, url, method, path) => {
   // /auth/* paths skip console.ts's auth gate, so these writes gate themselves.
-  if (path.startsWith("/auth/") && method !== "GET" && !path.startsWith("/auth/handoff")) {
+  const handoffBare = path === "/auth/handoff";
+  const codeAuthed =
+    path.startsWith("/auth/handoff/") || path.startsWith("/auth/oidc/");
+  if (path.startsWith("/auth/") && method !== "GET" && !codeAuthed && !handoffBare) {
     if (!(await consoleAuthorized(request, env, url))) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
@@ -401,6 +404,9 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
   // browser redeems a one-time code (in the link's fragment) for a session
   // of its own. ──
   if (path === "/auth/handoff" && method === "POST") {
+    if (!(await consoleAuthorized(request, env, url))) {
+      return Response.json({ error: "unauthorized" }, { status: 401 });
+    }
     const { next } = await body<{ next?: string }>();
     const code = Array.from(crypto.getRandomValues(new Uint8Array(16)))
       .map((b) => b.toString(16).padStart(2, "0"))
@@ -441,6 +447,109 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
       `${COOKIE}=${encodeURIComponent(cookie)}; HttpOnly; Secure; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax`,
     );
     return response;
+  }
+  // ── OIDC sign-in: configured with OIDC_ISSUER / OIDC_CLIENT_ID /
+  // OIDC_CLIENT_SECRET (wrangler secrets). Any successful IdP sign-in lands
+  // on the manager session — a single-manager server says so. ──
+  const oidcReady = !!(env.OIDC_ISSUER && env.OIDC_CLIENT_ID && env.OIDC_CLIENT_SECRET);
+  if (path === "/auth/oidc/login" && method === "GET") {
+    if (!oidcReady) return disclosed(422, "oidc_not_configured", "set OIDC_ISSUER, OIDC_CLIENT_ID and OIDC_CLIENT_SECRET on the Worker");
+    const discovery = (await (await fetch(`${env.OIDC_ISSUER}/.well-known/openid-configuration`)).json()) as {
+      authorization_endpoint?: string;
+    };
+    if (!discovery.authorization_endpoint) {
+      return disclosed(422, "oidc_discovery_failed", "the issuer published no authorization_endpoint");
+    }
+    const state = newId();
+    const verifier = Array.from(crypto.getRandomValues(new Uint8Array(32)))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const challenge = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier))))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    await setSetting(env, `oidc:${state}`, {
+      verifier,
+      next: url.searchParams.get("next") ?? "/",
+      exp: isoAt(0.25),
+    });
+    const redirect = new URL(discovery.authorization_endpoint);
+    redirect.searchParams.set("response_type", "code");
+    redirect.searchParams.set("client_id", env.OIDC_CLIENT_ID!);
+    redirect.searchParams.set("redirect_uri", `${url.origin}/auth/oidc/callback`);
+    redirect.searchParams.set("scope", "openid profile email");
+    redirect.searchParams.set("state", state);
+    redirect.searchParams.set("code_challenge", challenge);
+    redirect.searchParams.set("code_challenge_method", "S256");
+    return Response.redirect(redirect.toString(), 302);
+  }
+  if (path === "/auth/oidc/callback" && method === "GET") {
+    const code = url.searchParams.get("code") ?? "";
+    const state = url.searchParams.get("state") ?? "";
+    const stored = (await getSetting(env, `oidc:${state}`)) as { verifier?: string; next?: string; exp?: string } | null;
+    await env.DB.prepare("DELETE FROM workspace_settings WHERE key = ?1").bind(`oidc:${state}`).run();
+    if (!oidcReady || !code || !stored?.verifier) {
+      return Response.redirect(`${url.origin}/auth/oidc/error`, 302);
+    }
+    const discovery = (await (await fetch(`${env.OIDC_ISSUER}/.well-known/openid-configuration`)).json()) as {
+      token_endpoint?: string;
+    };
+    if (!discovery.token_endpoint) return Response.redirect(`${url.origin}/auth/oidc/error`, 302);
+    const tokenRes = await fetch(discovery.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: env.OIDC_CLIENT_ID!,
+        client_secret: env.OIDC_CLIENT_SECRET!,
+        redirect_uri: `${url.origin}/auth/oidc/callback`,
+        code_verifier: stored.verifier,
+      }),
+    });
+    if (!tokenRes.ok) return Response.redirect(`${url.origin}/auth/oidc/error`, 302);
+    const cookie = await mintCookie(env);
+    const target = new URL(stored.next ?? "/", url.origin);
+    const response = Response.redirect(target.toString(), 302);
+    response.headers.append(
+      "set-cookie",
+      `${COOKIE}=${encodeURIComponent(cookie)}; HttpOnly; Secure; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax`,
+    );
+    return response;
+  }
+  if (path === "/auth/oidc/exchange" && method === "POST") {
+    // The desktop app's own flow: it held the verifier and now turns its
+    // code into a session. The code was minted by the same IdP; exchange it.
+    const { code, verifier } = await body<{ code?: string; verifier?: string }>();
+    if (!oidcReady || !code || !verifier) return disclosed(422, "oidc_not_configured", "OIDC is not configured, or the code/verifier are missing");
+    const discovery = (await (await fetch(`${env.OIDC_ISSUER}/.well-known/openid-configuration`)).json()) as {
+      token_endpoint?: string;
+    };
+    if (!discovery.token_endpoint) return disclosed(422, "oidc_discovery_failed", "the issuer published no token_endpoint");
+    const tokenRes = await fetch(discovery.token_endpoint, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "authorization_code",
+        code,
+        client_id: env.OIDC_CLIENT_ID!,
+        client_secret: env.OIDC_CLIENT_SECRET!,
+        code_verifier: verifier,
+        redirect_uri: `${url.origin}/auth/oidc/callback`,
+      }),
+    });
+    if (!tokenRes.ok) return disclosed(401, "oidc_exchange_failed", `the token endpoint answered ${tokenRes.status}`);
+    const cookie = await mintCookie(env);
+    const response = Response.json({ ok: true });
+    response.headers.append(
+      "set-cookie",
+      `${COOKIE}=${encodeURIComponent(cookie)}; HttpOnly; Secure; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax`,
+    );
+    return response;
+  }
+  if (path === "/auth/oidc/error" && method === "GET") {
+    return new Response("Sign-in failed. Close this window and try again.", {
+      headers: { "content-type": "text/plain; charset=utf-8" },
+    });
   }
   if (path === "/auth/sessions/revoke" && method === "POST") {
     // One session per person here: revoking means signing out everywhere.
@@ -522,6 +631,24 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
     }
     return new Response(lines.join("\n") + "\n", {
       headers: { "content-type": "application/x-yaml; charset=utf-8" },
+    });
+  }
+
+  if (path === "/auth/config" && method === "GET") {
+    const issuer = env.OIDC_ISSUER ?? "";
+    let label: string | null = env.OIDC_PROVIDER_LABEL ?? null;
+    if (!label && issuer) {
+      try {
+        label = new URL(issuer).hostname;
+      } catch {
+        label = null;
+      }
+    }
+    return Response.json({
+      password_login_enabled: !env.CONSOLE_PASSWORD || true,
+      oidc_enabled: oidcReady,
+      oidc_provider_label: oidcReady ? label : null,
+      oidc_login_options: oidcReady ? [{ id: "default", label: label ?? "Sign in with SSO" }] : [],
     });
   }
 

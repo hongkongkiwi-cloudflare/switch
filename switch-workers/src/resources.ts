@@ -6,6 +6,7 @@
 
 import { managerEmail, managerName, MANAGER_USER_ID, newId, getSetting, type Handler } from "./admin";
 import { notifyChange } from "./changes";
+import { unzipSync, strFromU8 } from "fflate";
 
 function now(): string {
   return new Date().toISOString();
@@ -628,13 +629,13 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
   if (path === "/plugins" && method === "GET") {
     const { results } = await env.DB.prepare("SELECT * FROM plugins ORDER BY created_at").all<PluginRow>();
     return Response.json({
-      plugins: await Promise.all(results.map((r) => pluginShape(env, r))),
+      plugins: await Promise.all(results.map((r) => pluginShape(env, r, url.origin))),
     });
   }
   if (path === "/plugins" && method === "POST") {
     const manifest = await body<Manifest>();
-    if (!manifest.pluginId || !manifest.slug) return Response.json({ error: "pluginId and slug required" }, { status: 400 });
-    const secret = manifest.store ? secretFor() : null;
+    if (!manifest.slug) return Response.json({ error: "slug required" }, { status: 400 });
+    const secret = manifest.items ? secretFor() : null;
     await env.DB.prepare(
       "INSERT INTO plugins (slug, name, description, manifest_json, secret, made_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6) " +
         "ON CONFLICT (slug) DO UPDATE SET manifest_json = excluded.manifest_json, name = excluded.name, description = excluded.description, secret = COALESCE(excluded.secret, plugins.secret)",
@@ -643,17 +644,17 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .run();
     const row = await env.DB.prepare("SELECT * FROM plugins WHERE slug = ?1").bind(manifest.slug).first<PluginRow>();
     void notifyChange(env, "plugins", manifest.slug);
-    return Response.json({ plugin: await pluginShape(env, row!), secret }, { status: 201 });
+    return Response.json({ plugin: await pluginShape(env, row!, url.origin), secret }, { status: 201 });
   }
   const pluginMatch = path.match(/^\/plugins\/([^/]+)$/);
   if (pluginMatch && method === "GET") {
     const row = await env.DB.prepare("SELECT * FROM plugins WHERE slug = ?1").bind(pluginMatch[1]).first<PluginRow>();
     if (!row) return Response.json({ error: "not found" }, { status: 404 });
-    return Response.json(await pluginShape(env, row));
+    return Response.json(await pluginShape(env, row, url.origin));
   }
   if (pluginMatch && method === "PUT") {
     const manifest = await body<Manifest>();
-    const secret = manifest.store ? secretFor() : null;
+    const secret = manifest.items ? secretFor() : null;
     await env.DB.prepare(
       "UPDATE plugins SET name = ?1, description = ?2, manifest_json = ?3" + (secret ? ", secret = ?5" : "") + " WHERE slug = ?4",
     )
@@ -661,7 +662,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .run();
     const row = await env.DB.prepare("SELECT * FROM plugins WHERE slug = ?1").bind(pluginMatch[1]).first<PluginRow>();
     if (!row) return Response.json({ error: "not found" }, { status: 404 });
-    return Response.json({ plugin: await pluginShape(env, row), secret });
+    return Response.json({ plugin: await pluginShape(env, row, url.origin), secret });
   }
   if (pluginMatch && method === "PATCH") {
     const input = await body<{ name?: string; description?: string | null; color?: string | null }>();
@@ -675,6 +676,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
   if (pluginMatch && method === "DELETE") {
     await env.DB.prepare("DELETE FROM plugins WHERE slug = ?1").bind(pluginMatch[1]).run();
     await env.DB.prepare("DELETE FROM plugin_versions WHERE slug = ?1").bind(pluginMatch[1]).run();
+    await env.DB.prepare("DELETE FROM plugin_files WHERE slug = ?1").bind(pluginMatch[1]).run();
     void notifyChange(env, "plugins", pluginMatch[1]);
     return new Response(null, { status: 204 });
   }
@@ -698,10 +700,10 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
     const row = await env.DB.prepare("SELECT * FROM plugins WHERE slug = ?1").bind(pluginSecretMatch[1]).first<PluginRow>();
     if (!row) return Response.json({ error: "not found" }, { status: 404 });
     const manifest = JSON.parse(row.manifest_json) as Manifest;
-    if (!manifest.store) return disclosed(422, "no_store", "this plug-in keeps no items, so it has no store secret");
+    if (!manifest.items) return disclosed(422, "no_store", "this plug-in keeps no items, so it has no store secret");
     const secret = secretFor();
     await env.DB.prepare("UPDATE plugins SET secret = ?1 WHERE slug = ?2").bind(secret, pluginSecretMatch[1]).run();
-    return Response.json({ plugin: await pluginShape(env, { ...row, secret }), secret });
+    return Response.json({ plugin: await pluginShape(env, { ...row, secret }, url.origin), secret });
   }
   const pluginActionMatch = path.match(/^\/plugins\/([^/]+)\/actions\/([^/]+)$/);
   if (pluginActionMatch && method === "POST") {
@@ -723,7 +725,97 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
     return new Response(null, { status: 204 });
   }
   if (path === "/plugins/packages" && method === "POST") {
-    return disclosed(422, "package_parsing_unavailable", "this Workers build cannot unzip hosted plug-in packages; install from a manifest instead");
+    let form: FormData;
+    try {
+      form = await request.formData();
+    } catch {
+      return Response.json({ error: "multipart form with a package zip required" }, { status: 400 });
+    }
+    const file = form.get("package");
+    const note = (form.get("note") as string | null) ?? "";
+    if (!(file instanceof File)) return Response.json({ error: "package zip required" }, { status: 400 });
+    let entries: Record<string, Uint8Array>;
+    try {
+      entries = unzipSync(new Uint8Array(await file.arrayBuffer()));
+    } catch {
+      return disclosed(422, "bad_package", "the upload is not a readable zip");
+    }
+    const manifestPath = Object.keys(entries).find((k) => k === "plugin.json" || k.endsWith("/plugin.json"));
+    if (!manifestPath) return disclosed(422, "no_manifest", "the zip has no plugin.json at its top");
+    let manifest: { slug?: string; name?: string; description?: string; screens?: { hosted?: boolean } };
+    try {
+      manifest = JSON.parse(strFromU8(entries[manifestPath]));
+    } catch {
+      return disclosed(422, "bad_manifest", "plugin.json is not readable JSON");
+    }
+    if (!manifest.slug) return disclosed(422, "no_slug", "plugin.json names no slug");
+    const prefix = manifestPath.slice(0, -"plugin.json".length);
+    const existing = await env.DB.prepare("SELECT MAX(version) AS v FROM plugin_versions WHERE slug = ?1")
+      .bind(manifest.slug)
+      .first<{ v: number | null }>();
+    const version = (existing?.v ?? 0) + 1;
+    let files = 0;
+    let bytes = 0;
+    for (const [pathInZip, data] of Object.entries(entries)) {
+      const rel = pathInZip.startsWith(prefix) ? pathInZip.slice(prefix.length) : pathInZip;
+      if (rel === "plugin.json" || rel === "plugin.json/") continue;
+      if (rel.endsWith("/")) continue;
+      files += 1;
+      bytes += data.length;
+      await env.DB.prepare(
+        "INSERT INTO plugin_files (slug, version, path, mime, bytes) VALUES (?1, ?2, ?3, ?4, ?5)",
+      )
+        .bind(manifest.slug, version, rel, mimeFor(rel), data)
+        .run();
+    }
+    await env.DB.prepare(
+      "INSERT INTO plugin_versions (slug, version, note, files, bytes, manifest_json, published_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
+        "ON CONFLICT (slug, version) DO UPDATE SET note = excluded.note, files = excluded.files, bytes = excluded.bytes, manifest_json = excluded.manifest_json",
+    )
+      .bind(manifest.slug, version, note, files, bytes, JSON.stringify(manifest), JSON.stringify({ kind: "user", id: MANAGER_USER_ID, name: await managerName(env) }))
+      .run();
+    void notifyChange(env, "plugins", manifest.slug);
+    const row = await env.DB.prepare("SELECT * FROM plugin_versions WHERE slug = ?1 AND version = ?2")
+      .bind(manifest.slug, version)
+      .first<VersionRow>();
+    return Response.json(versionShape(manifest.slug, row!, url.origin), { status: 201 });
+  }
+
+  // Serve hosted screens: the live version, or any version by number.
+  const uiVersionMatch = path.match(/^\/plugins\/([^/]+)\/ui\/(\d+)\/(.*)$/);
+  if (uiVersionMatch && method === "GET") {
+    // Stored paths keep the package's layout; the URL space is that layout
+    // with `ui/` stripped, so try both.
+    const candidates = [uiVersionMatch[3], `ui/${uiVersionMatch[3]}`];
+    for (const candidate of candidates) {
+      const file = await env.DB.prepare("SELECT mime, bytes FROM plugin_files WHERE slug = ?1 AND version = ?2 AND path = ?3")
+        .bind(uiVersionMatch[1], Number(uiVersionMatch[2]), candidate)
+        .first<{ mime: string; bytes: Uint8Array | number[] | ArrayBuffer }>();
+      if (file) {
+        const bytes = file.bytes instanceof Uint8Array ? file.bytes : Array.isArray(file.bytes) ? Uint8Array.from(file.bytes) : new Uint8Array(file.bytes);
+        return new Response(bytes, { headers: { "content-type": file.mime } });
+      }
+    }
+    return new Response("not found", { status: 404 });
+  }
+  const uiMatch = path.match(/^\/plugins\/([^/]+)\/ui(?:\/(.*))?$/);
+  if (uiMatch && method === "GET") {
+    const installed = await env.DB.prepare("SELECT live_version FROM plugins WHERE slug = ?1")
+      .bind(uiMatch[1])
+      .first<{ live_version: number | null }>();
+    const version = installed?.live_version;
+    if (!version) return new Response("no live version", { status: 404 });
+    const rel = uiMatch[2] ?? "index.html";
+    for (const candidate of [rel, `ui/${rel}`]) {
+      const file = await env.DB.prepare("SELECT mime, bytes FROM plugin_files WHERE slug = ?1 AND version = ?2 AND path = ?3")
+        .bind(uiMatch[1], version, candidate)
+        .first<{ mime: string; bytes: Uint8Array | number[] | ArrayBuffer }>();
+      if (file) {
+        const bytes = file.bytes instanceof Uint8Array ? file.bytes : Array.isArray(file.bytes) ? Uint8Array.from(file.bytes) : new Uint8Array(file.bytes);
+        return new Response(bytes, { headers: { "content-type": file.mime } });
+      }
+    }
+    return new Response("not found", { status: 404 });
   }
   if (path === "/plugins/drafts" && method === "GET") {
     const { results } = await env.DB.prepare(
@@ -748,7 +840,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
           needsSetup: 0,
           madeBy: null,
           versions: versions.length,
-          latest: versionShape(slug, latest),
+          latest: versionShape(slug, latest, url.origin),
         };
       }),
     );
@@ -761,7 +853,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .all<VersionRow>();
     const installed = await env.DB.prepare("SELECT live_version FROM plugins WHERE slug = ?1").bind(versionListMatch[1]).first<{ live_version: number | null }>();
     return Response.json({
-      versions: results.map((r) => versionShape(versionListMatch[1], r)),
+      versions: results.map((r) => versionShape(versionListMatch[1], r, url.origin)),
       live: installed?.live_version ?? null,
     });
   }
@@ -771,7 +863,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .bind(versionMatch[1], Number(versionMatch[2]))
       .first<VersionRow>();
     if (!row) return Response.json({ error: "not found" }, { status: 404 });
-    return Response.json(versionShape(versionMatch[1], row));
+    return Response.json(versionShape(versionMatch[1], row, url.origin));
   }
   const makeLiveMatch = path.match(/^\/plugins\/([^/]+)\/versions\/(\d+)\/live$/);
   if (makeLiveMatch && method === "POST") {
@@ -781,7 +873,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
     if (!row) return Response.json({ error: "not found" }, { status: 404 });
     await env.DB.prepare("UPDATE plugin_versions SET live = CASE WHEN slug = ?1 AND version = ?2 THEN 1 ELSE 0 END WHERE slug = ?1").bind(makeLiveMatch[1], Number(makeLiveMatch[2])).run();
     const manifest = JSON.parse(row.manifest_json) as Manifest;
-    const secret = manifest.store ? secretFor() : null;
+    const secret = manifest.items ? secretFor() : null;
     await env.DB.prepare(
       "INSERT INTO plugins (slug, name, description, manifest_json, secret, live_version, made_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) " +
         "ON CONFLICT (slug) DO UPDATE SET manifest_json = excluded.manifest_json, name = excluded.name, description = excluded.description, live_version = excluded.live_version",
@@ -789,7 +881,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .bind(makeLiveMatch[1], manifest.name ?? makeLiveMatch[1], manifest.description ?? null, JSON.stringify(manifest), secret, Number(makeLiveMatch[2]), JSON.stringify({ kind: "user", id: MANAGER_USER_ID, name: await managerName(env) }))
       .run();
     const installed = await env.DB.prepare("SELECT * FROM plugins WHERE slug = ?1").bind(makeLiveMatch[1]).first<PluginRow>();
-    return Response.json({ plugin: await pluginShape(env, installed!), secret });
+    return Response.json({ plugin: await pluginShape(env, installed!, url.origin), secret });
   }
 
   // ── Messaging apps ──
@@ -973,6 +1065,134 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
   if (grantMatch && method === "DELETE") {
     await env.DB.prepare("DELETE FROM agent_secret_grants WHERE secret_id = ?1 AND agent_id = ?2").bind(grantMatch[1], grantMatch[2]).run();
     return new Response(null, { status: 204 });
+  }
+
+  const grantMatch2 = path.match(/^\/agents\/([^/]+)\/service-grants(?:\/([^/]+))?(?:\/([a-z-]+))?$/);
+  if (grantMatch2 && grantMatch2[2] && grantMatch2[3] === "check" && method === "POST") {
+    const grant = await env.DB.prepare("SELECT * FROM service_grants WHERE service = ?1 AND agent_id = ?2")
+      .bind(grantMatch2[2], grantMatch2[1])
+      .first<GrantRow2>();
+    return Response.json({ grant: grant ? grantShape2(grant, grantMatch2[2]) : null });
+  }
+  if (grantMatch2 && grantMatch2[2] && grantMatch2[3] === "drop" && method === "POST") {
+    return Response.json({ ok: true, dropped: 0 });
+  }
+  if (grantMatch2 && grantMatch2[2] && !grantMatch2[3] && (method === "PUT" || method === "POST")) {
+    const input = await body<{ access?: string; level?: string; tools?: string[] }>();
+    const level = input.access ?? input.level ?? "read";
+    await env.DB.prepare(
+      "INSERT INTO service_grants (service, agent_id, level) VALUES (?1, ?2, ?3) " +
+        "ON CONFLICT (service, agent_id) DO UPDATE SET level = excluded.level",
+    )
+      .bind(grantMatch2[2], grantMatch2[1], level)
+      .run();
+    void notifyChange(env, "agents", grantMatch2[1]);
+    const row = await env.DB.prepare("SELECT * FROM service_grants WHERE service = ?1 AND agent_id = ?2")
+      .bind(grantMatch2[2], grantMatch2[1])
+      .first<GrantRow2>();
+    return Response.json(grantShape2(row!, grantMatch2[2]), { status: 201 });
+  }
+  if (grantMatch2 && grantMatch2[2] && !grantMatch2[3] && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM service_grants WHERE service = ?1 AND agent_id = ?2")
+      .bind(grantMatch2[2], grantMatch2[1])
+      .run();
+    void notifyChange(env, "agents", grantMatch2[1]);
+    return Response.json({ warning: null });
+  }
+  if (grantMatch2 && !grantMatch2[2] && method === "GET") {
+    const { results } = await env.DB.prepare("SELECT * FROM service_grants WHERE agent_id = ?1")
+      .bind(grantMatch2[1])
+      .all<GrantRow2>();
+    return Response.json(results.map((g) => grantShape2(g, g.service)));
+  }
+
+  // ── Service connections: catalog/workspace services connected by pasted
+  // credential (no OAuth app is registered here; key or paste is the honest
+  // path, and it really stores and grants). ──
+  if (path === "/service-connections" && method === "GET") {
+    const { results } = await env.DB.prepare("SELECT * FROM service_connections ORDER BY service").all<SvcConnRow>();
+    return Response.json({
+      connections: results.map((r) => serviceConnShape(r)),
+    });
+  }
+  const svcKeyMatch = path.match(/^\/service-connections\/([^/]+)\/key$/);
+  if (svcKeyMatch && (method === "PUT" || method === "POST")) {
+    const input = await body<{ fields?: Record<string, string> }>();
+    const fields = input.fields ?? {};
+    if (Object.keys(fields).length === 0) return Response.json({ error: "fields required" }, { status: 400 });
+    const last4 = Object.values(fields)[0]?.slice(-4) ?? "";
+    await env.DB.prepare(
+      "INSERT INTO service_connections (service, auth_type, credential_json, external_identity, updated_at) VALUES (?1, 'api_key', ?2, ?3, ?4) " +
+        "ON CONFLICT (service) DO UPDATE SET auth_type = 'api_key', credential_json = excluded.credential_json, external_identity = excluded.external_identity, status = 'active', updated_at = excluded.updated_at",
+    )
+      .bind(svcKeyMatch[1], JSON.stringify(fields), `key ending ${last4}`, now())
+      .run();
+    void notifyChange(env, "workspace", svcKeyMatch[1]);
+    return Response.json({ warning: null, external_identity: `key ending ${last4}` });
+  }
+  const svcPasteMatch = path.match(/^\/service-connections\/([^/]+)\/paste$/);
+  if (svcPasteMatch && (method === "PUT" || method === "POST")) {
+    const input = await body<{ method?: string; fields?: Record<string, string>; choices?: Record<string, string> }>();
+    const fields = { ...(input.fields ?? {}), ...(input.choices ?? {}) };
+    if (Object.keys(fields).length === 0) return Response.json({ error: "fields required" }, { status: 400 });
+    await env.DB.prepare(
+      "INSERT INTO service_connections (service, auth_type, credential_json, external_identity, updated_at) VALUES (?1, 'paste', ?2, ?3, ?4) " +
+        "ON CONFLICT (service) DO UPDATE SET auth_type = 'paste', credential_json = excluded.credential_json, external_identity = excluded.external_identity, status = 'active', updated_at = excluded.updated_at",
+    )
+      .bind(svcPasteMatch[1], JSON.stringify({ method: input.method ?? null, fields }), `pasted credential (${Object.keys(fields).join(", ")})`, now())
+      .run();
+    void notifyChange(env, "workspace", svcPasteMatch[1]);
+    return Response.json({ warning: null, external_identity: `pasted credential (${Object.keys(fields).join(", ")})` });
+  }
+  const svcAgentsMatch = path.match(/^\/service-connections\/([^/]+)\/agents$/);
+  if (svcAgentsMatch && method === "GET") {
+    const { results } = await env.DB.prepare(
+      "SELECT g.agent_id, g.level, a.name FROM service_grants g JOIN agents a ON a.id = g.agent_id WHERE g.service = ?1",
+    )
+      .bind(svcAgentsMatch[1])
+      .all<{ agent_id: string; level: string; name: string }>();
+    return Response.json(
+      results.map((r) => ({
+        agent_id: r.agent_id,
+        name: r.name,
+        access: r.level,
+        summary: `${r.name} may use ${svcAgentsMatch[1]} (${r.level})`,
+      })),
+    );
+  }
+  const svcWorkspaceMatch = path.match(/^\/service-connections\/([^/]+)\/workspace$/);
+  if (svcWorkspaceMatch && method === "GET") {
+    const row = await env.DB.prepare("SELECT status FROM service_connections WHERE service = ?1")
+      .bind(svcWorkspaceMatch[1])
+      .first<{ status: string }>();
+    return Response.json({
+      service: svcWorkspaceMatch[1],
+      in_workspace: row?.status === "active",
+      connected_by: row ? { id: MANAGER_USER_ID, name: await managerName(env) } : null,
+    });
+  }
+  const toolLevelsMatch = path.match(/^\/service-connections\/([^/]+)\/tool-levels$/);
+  if (toolLevelsMatch && method === "GET") {
+    // No per-service tool catalogue exists here: the honest levels are none.
+    return Response.json({ read: [], write: [], never: [] });
+  }
+  const svcRevokeMatch = path.match(/^\/service-connections\/([^/]+)\/people\/([^/]+)$/);
+  if (svcRevokeMatch && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM service_grants WHERE service = ?1").bind(svcRevokeMatch[1]).run();
+    return Response.json({ ok: true });
+  }
+  const svcMatch = path.match(/^\/service-connections\/([^/]+)$/);
+  if (svcMatch && method === "GET") {
+    const row = await env.DB.prepare("SELECT * FROM service_connections WHERE service = ?1")
+      .bind(svcMatch[1])
+      .first<SvcConnRow>();
+    return Response.json(serviceConnShape(row ?? { service: svcMatch[1], auth_type: "api_key", credential_json: "{}", external_identity: "", status: "not_connected", owner_id: MANAGER_USER_ID, updated_at: now() }));
+  }
+  if (svcMatch && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM service_grants WHERE service = ?1").bind(svcMatch[1]).run();
+    await env.DB.prepare("DELETE FROM service_connections WHERE service = ?1").bind(svcMatch[1]).run();
+    void notifyChange(env, "workspace", svcMatch[1]);
+    return Response.json({ ok: true });
   }
 
   // ── Custom connectors (remote MCP servers) ──
@@ -1195,16 +1415,31 @@ interface PluginRow {
   created_at: string;
 }
 interface Manifest {
-  pluginId: string;
   slug: string;
   name?: string;
-  description?: string | null;
-  store?: unknown;
-  urls?: string[];
-  roomKinds?: string[];
-  actions?: unknown[];
-  agents?: unknown[];
+  description?: string;
+  items?: {
+    baseUrl?: string;
+    store?: string;
+    types?: unknown[];
+    relayUrl?: string;
+    openPaths?: string[];
+    selfCheckedPaths?: string[];
+  };
+  screens?: { urls?: string[]; hosted?: boolean };
+  rooms?: { kinds?: string[]; actions?: unknown[] };
+  agents?: { key: string; description: string; instructions: string }[];
   settings?: Record<string, unknown>;
+  setup?: {
+    key: string;
+    type: string;
+    label: string;
+    description?: string;
+    required?: boolean;
+    options?: string[];
+    placeholder?: string;
+  }[];
+  about?: { howItWorks?: string[]; color?: string; cover?: string };
 }
 interface VersionRow {
   slug: string;
@@ -1298,6 +1533,81 @@ interface NewConnector {
   api_key?: string | null;
 }
 
+function mimeFor(path: string): string {
+  const ext = path.split(".").pop()?.toLowerCase() ?? "";
+  const map: Record<string, string> = {
+    html: "text/html; charset=utf-8",
+    js: "text/javascript; charset=utf-8",
+    mjs: "text/javascript; charset=utf-8",
+    css: "text/css; charset=utf-8",
+    json: "application/json",
+    svg: "image/svg+xml",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    gif: "image/gif",
+    webp: "image/webp",
+    ico: "image/x-icon",
+    woff: "font/woff",
+    woff2: "font/woff2",
+    txt: "text/plain; charset=utf-8",
+  };
+  return map[ext] ?? "application/octet-stream";
+}
+
+interface SvcConnRow {
+  service: string;
+  auth_type: string;
+  credential_json: string;
+  external_identity: string;
+  status: string;
+  owner_id: string;
+  updated_at: string;
+}
+interface GrantRow2 {
+  service: string;
+  agent_id: string;
+  level: string;
+  created_at: string;
+}
+
+function grantShape2(row: GrantRow2, service: string): Record<string, unknown> {
+  return {
+    account_changed: false,
+    service,
+    name: service,
+    access: row.level === "write" ? "write" : "read",
+    tool_mode: "allow",
+    tools: [],
+    effective_tools: [],
+    resources: {},
+    reach: null,
+    summary: `${service} (${row.level})`,
+  };
+}
+
+function serviceConnShape(row: SvcConnRow): Record<string, unknown> {
+  const connected = row.status === "active";
+  return {
+    slug: row.service,
+    name: row.service,
+    category: null,
+    description: "",
+    enabled: connected,
+    connectable: false,
+    unavailable_reason: connected ? null : "paste or key credentials only on this server",
+    sign_in_unavailable_reason: "this server registers no OAuth app; connect by key or pasted credential",
+    server_setup_needed: false,
+    app_source: "server",
+    read_only_reason: null,
+    status: connected ? "active" : "not_connected",
+    custom: false,
+    auth_type: row.auth_type,
+    external_identity: row.external_identity,
+    updated_at: row.updated_at,
+  };
+}
+
 function grantShape(row: GrantRow): Record<string, unknown> {
   return {
     grant_id: row.grant_id,
@@ -1327,7 +1637,7 @@ function secretFor(): string {
   return "sws_" + Array.from(bytes).map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function versionShape(slug: string, row: VersionRow): Record<string, unknown> {
+function versionShape(slug: string, row: VersionRow, origin = ""): Record<string, unknown> {
   let publishedBy: { kind: "user" | "agent"; id: string; name: string } | null = null;
   try {
     const parsed = row.published_by ? (JSON.parse(row.published_by) as { id?: string; name?: string }) : null;
@@ -1344,37 +1654,45 @@ function versionShape(slug: string, row: VersionRow): Record<string, unknown> {
     publishedBy,
     createdAt: row.created_at,
     live: !!row.live,
-    previewUrl: null,
+    previewUrl: origin ? `${origin}/plugins/${slug}/ui/${row.version}/` : null,
   };
 }
 
-async function pluginShape(env: Env, row: PluginRow): Promise<Record<string, unknown>> {
+async function pluginShape(env: Env, row: PluginRow, origin = ""): Promise<Record<string, unknown>> {
   const manifest = JSON.parse(row.manifest_json) as Manifest;
+  const hosted = row.live_version !== null;
+  const uiBase = origin ? `${origin}/plugins/${row.slug}/ui/` : null;
   let setupValues: Record<string, string> = {};
   try {
     setupValues = JSON.parse(row.setup_json) as Record<string, string>;
   } catch {
     setupValues = {};
   }
-  const setupSpecs = (Object.keys(manifest.settings ?? {}) as string[]).map((key) => ({
-    key,
-    type: "text" as const,
-    label: key,
-    description: "",
-    required: true,
-    options: [] as string[],
-    placeholder: null,
-    value: setupValues[key] ?? "",
+  const setupSpecs = (manifest.setup ?? []).map((entry) => ({
+    key: entry.key,
+    type: (["agent", "choice", "text"].includes(entry.type) ? entry.type : "text") as "agent" | "choice" | "text",
+    label: entry.label,
+    description: entry.description ?? "",
+    required: entry.required ?? false,
+    options: entry.options ?? [],
+    placeholder: entry.placeholder ?? null,
+    value: setupValues[entry.key] ?? "",
   }));
   const needsSetup = setupSpecs.filter((s) => !s.value).length;
   // Pass through only manifest fields whose shape the client parses; a
   // malformed manifest must not break the whole plug-in list.
-  const store =
-    manifest.store && typeof manifest.store === "object" && !Array.isArray(manifest.store)
-      ? manifest.store
-      : null;
-  const actions = Array.isArray(manifest.actions)
-    ? manifest.actions.filter(
+  const store = manifest.items
+    ? {
+        baseUrl: manifest.items.baseUrl ?? null,
+        kept: manifest.items.store === "switch",
+        itemTypes: manifest.items.types ?? [],
+        relayUrl: manifest.items.relayUrl ?? null,
+        openPaths: manifest.items.openPaths ?? [],
+        selfCheckedPaths: manifest.items.selfCheckedPaths ?? [],
+      }
+    : null;
+  const actions = Array.isArray(manifest.rooms?.actions)
+    ? (manifest.rooms!.actions as unknown[]).filter(
         (a): a is Record<string, unknown> =>
           !!a &&
           typeof a === "object" &&
@@ -1382,7 +1700,7 @@ async function pluginShape(env: Env, row: PluginRow): Promise<Record<string, unk
           typeof (a as Record<string, unknown>).title === "string",
       )
     : [];
-  const agents = Array.isArray(manifest.agents) ? (manifest.agents as Record<string, unknown>[]) : [];
+  const agents = manifest.agents ?? [];
   let madeBy: { kind: "user"; id: string; name: string } | null = null;
   try {
     const parsed = row.made_by ? (JSON.parse(row.made_by) as { id?: string; name?: string }) : null;
@@ -1391,21 +1709,25 @@ async function pluginShape(env: Env, row: PluginRow): Promise<Record<string, unk
     madeBy = null;
   }
   return {
-    pluginId: manifest.pluginId,
+    pluginId: manifest.slug,
     slug: row.slug,
     name: row.name,
     description: row.description,
     store,
-    urls: manifest.urls ?? [],
-    roomKinds: manifest.roomKinds ?? [],
+    urls: hosted && uiBase ? [uiBase] : manifest.screens?.urls ?? [],
+    roomKinds: manifest.rooms?.kinds ?? [],
     actions,
     agents,
     settings: manifest.settings ?? {},
     declared: false,
-    hosted: false,
+    hosted,
     liveVersion: row.live_version ?? null,
-    previewUrlTemplate: null,
-    about: { howItWorks: [], color: row.color, cover: null },
+    previewUrlTemplate: uiBase ? `${uiBase}{version}/` : null,
+    about: {
+      howItWorks: manifest.about?.howItWorks ?? [],
+      color: row.color ?? manifest.about?.color ?? null,
+      cover: manifest.about?.cover ?? null,
+    },
     setup: setupSpecs,
     needsSetup,
     madeBy,

@@ -41,7 +41,10 @@ function makeCall(): (path: string, request?: ChatsRequest) => Promise<Response>
         ...(request.body !== undefined ? { "content-type": "application/json" } : {}),
         cookie: cookieHeader(),
       },
-      body: request.body !== undefined ? JSON.stringify(request.body) : undefined,
+      body:
+        request.body !== undefined
+          ? JSON.stringify(request.body)
+          : (request as { formData?: FormData }).formData ?? undefined,
     });
     for (const setCookie of response.headers.getSetCookie()) {
       const [pair] = setCookie.split(";");
@@ -352,5 +355,71 @@ describe.skipIf(!BASE)("upstream switch-client against the live server", () => {
     const conn = new ConnectorsClient({ call });
     const gh = await conn.gitHubConnection();
     expect(gh.status).toBe("not_connected");
+  });
+
+  it("decision settings: camelCase shapes, endpoint mode, honest failed test", async () => {
+    const ws = new WorkspaceClient({ call });
+    const saved = await ws.updateDecisionSettings({ backend: "endpoint", endpoint: "https://example.com/decide", apiKey: "k", threshold: null });
+    expect(saved.kind).toBe("saved");
+    if (saved.kind === "saved") {
+      expect(saved.settings.backend).toBe("endpoint");
+      expect(saved.settings.hasKey).toBe(true);
+      expect(saved.settings.endpointAllowed).toBe(true);
+    }
+    const outcome = await ws.testDecisionSettings({ backend: "endpoint", endpoint: "https://example.com/decide", apiKey: "k", threshold: null });
+    expect(outcome.ok).toBe(false);
+    expect(outcome.error).not.toBeNull();
+    expect(typeof outcome.latencyMs).toBe("number");
+    const back = await ws.updateDecisionSettings({ backend: "server_default" });
+    expect(back.kind).toBe("saved");
+  });
+
+  it("service connections: connect by key, grant, check, disconnect", async () => {
+    const conn = new ConnectorsClient({ call });
+    const agents = await directory.listAgents();
+    const connected = await conn.connectServiceWithKey("e2e-service", { api_key: "sk-e2e-1234" });
+    expect(connected.external_identity).toContain("1234");
+    await conn.setServiceGrant(agents[0].id, "e2e-service", { access: "read", resources: {} });
+    const check = await conn.checkServiceGrant(agents[0].id, "e2e-service");
+    expect(check.grant?.service).toBe("e2e-service");
+    const connections = await conn.serviceConnections();
+    const mine = connections.find((c) => c.slug === "e2e-service");
+    expect(mine?.status).toBe("active");
+    await conn.disconnectService("e2e-service");
+    expect((await conn.serviceConnections()).some((c) => c.slug === "e2e-service")).toBe(false);
+  });
+
+  it("hosted plug-in: publish a real zip, make live, serve its files", async () => {
+    const { zipSync, strToU8 } = await import("fflate");
+    const plugins = new PluginsClient({ call });
+    await call("/plugins/e2e-hosted", { method: "DELETE" }).catch(() => {});
+    const manifest = {
+      slug: "e2e-hosted",
+      name: "E2E Hosted",
+      description: "from the integration test",
+      screens: { hosted: true },
+      rooms: { kinds: [], actions: [] },
+      agents: [],
+      settings: {},
+      setup: [{ key: "token", type: "text", label: "Token", description: "", required: true }],
+    };
+    const zip = zipSync({
+      "plugin.json": strToU8(JSON.stringify(manifest)),
+      "ui/index.html": strToU8("<html><body>HOSTED_E2E_OK</body></html>"),
+      "ui/app.js": strToU8("console.log(1);"),
+    });
+    const version = await plugins.publishPackage(new File([zip as BlobPart], "package.zip"), "e2e");
+    expect(version.slug).toBe("e2e-hosted");
+    expect(version.files).toBe(2);
+    expect(version.previewUrl).toContain("/plugins/e2e-hosted/ui/1/");
+    const installed = await plugins.makeLive("e2e-hosted", 1);
+    expect(installed.plugin.hosted).toBe(true);
+    expect(installed.plugin.liveVersion).toBe(1);
+    expect(installed.plugin.urls[0]).toContain("/plugins/e2e-hosted/ui");
+    const page = await fetch(`${BASE}/plugins/e2e-hosted/ui/1/index.html`, { headers: { cookie: cookieHeader() } });
+    expect(await page.text()).toContain("HOSTED_E2E_OK");
+    const live = await fetch(`${BASE}/plugins/e2e-hosted/ui/index.html`, { headers: { cookie: cookieHeader() } });
+    expect(live.status).toBe(200);
+    await plugins.remove("e2e-hosted");
   });
 });

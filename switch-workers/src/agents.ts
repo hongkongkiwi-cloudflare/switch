@@ -112,6 +112,58 @@ async function autoRoute(
   }
 }
 
+/** The room's library — attached references, documents and package items —
+ * as a system-prompt block, capped so a big library cannot swamp a reply. */
+async function roomLibrary(env: Env, roomId: string): Promise<string> {
+  const CAP = 8_000;
+  const { results: links } = await env.DB.prepare(
+    "SELECT resource_kind, resource_id FROM resource_rooms WHERE room_id = ?1",
+  )
+    .bind(roomId)
+    .all<{ resource_kind: string; resource_id: string }>();
+  let out = "";
+  for (const { resource_kind, resource_id } of links) {
+    if (out.length >= CAP) break;
+    if (resource_kind === "document") {
+      const row = await env.DB.prepare(
+        "SELECT name, instructions, content FROM documents WHERE id = ?1",
+      )
+        .bind(resource_id)
+        .first<{ name: string; instructions: string; content: string }>();
+      if (!row) continue;
+      out += `\n## Document: ${row.name}\n${row.instructions ? `(${row.instructions})\n` : ""}${row.content.slice(0, CAP - out.length)}\n`;
+    } else if (resource_kind === "reference") {
+      const row = await env.DB.prepare(
+        "SELECT name, type, instructions, value_json FROM references_tbl WHERE id = ?1",
+      )
+        .bind(resource_id)
+        .first<{ name: string; type: string; instructions: string; value_json: string }>();
+      if (!row) continue;
+      out += `\n## Reference (${row.type}): ${row.name}\n${row.instructions ? `(${row.instructions})\n` : ""}${row.value_json.slice(0, CAP - out.length)}\n`;
+    } else if (resource_kind === "package") {
+      const { results: refs } = await env.DB.prepare(
+        "SELECT r.name, r.type, r.instructions, r.value_json FROM package_items pi JOIN references_tbl r ON r.id = pi.item_id WHERE pi.package_id = ?1 AND pi.kind = 'reference'",
+      )
+        .bind(resource_id)
+        .all<{ name: string; type: string; instructions: string; value_json: string }>();
+      for (const row of refs) {
+        if (out.length >= CAP) break;
+        out += `\n## Reference (${row.type}): ${row.name}\n${row.instructions ? `(${row.instructions})\n` : ""}${row.value_json.slice(0, CAP - out.length)}\n`;
+      }
+      const { results: docs } = await env.DB.prepare(
+        "SELECT d.name, d.instructions, d.content FROM package_items pi JOIN documents d ON d.id = pi.item_id WHERE pi.package_id = ?1 AND pi.kind = 'document'",
+      )
+        .bind(resource_id)
+        .all<{ name: string; instructions: string; content: string }>();
+      for (const row of docs) {
+        if (out.length >= CAP) break;
+        out += `\n## Document: ${row.name}\n${row.instructions ? `(${row.instructions})\n` : ""}${row.content.slice(0, CAP - out.length)}\n`;
+      }
+    }
+  }
+  return out.trim() ? `\n\n--- The room's library (use it; prefer it over your priors):\n${out}` : "";
+}
+
 async function generateReply(env: Env, roomId: string, agent: AgentSpec, sinceMessageId: number): Promise<string> {
   const { results } = await env.DB.prepare(
     "SELECT author_type, author, body FROM messages WHERE room_id = ?1 AND id <= ?2 " +
@@ -120,6 +172,8 @@ async function generateReply(env: Env, roomId: string, agent: AgentSpec, sinceMe
     .bind(roomId, sinceMessageId)
     .all<{ author_type: string; author: string; body: string }>();
   const transcript = buildTranscript(results.reverse());
+  const library = await roomLibrary(env, roomId);
+  const system = `${agent.instructions ?? ""}${library}`;
 
   const provider = agent.provider || "workers-ai";
   if (provider === "anthropic") {
@@ -128,7 +182,7 @@ async function generateReply(env: Env, roomId: string, agent: AgentSpec, sinceMe
     const request = buildAnthropicRequest({
       apiKey: env.ANTHROPIC_API_KEY,
       model: agent.model,
-      system: agent.instructions,
+      system,
       transcript,
       agentName: agent.name,
     });
@@ -145,7 +199,7 @@ async function generateReply(env: Env, roomId: string, agent: AgentSpec, sinceMe
       baseUrl: env.OPENAI_BASE_URL ?? null,
       apiKey: env.OPENAI_API_KEY,
       model: agent.model,
-      system: agent.instructions,
+      system,
       transcript,
       agentName: agent.name,
     });
@@ -161,7 +215,7 @@ async function generateReply(env: Env, roomId: string, agent: AgentSpec, sinceMe
       {
         role: "system",
         content:
-          `${agent.instructions}\nYou are "${agent.name}", one teammate among several in a shared ` +
+          `${system}\nYou are "${agent.name}", one teammate among several in a shared ` +
           `room. Reply as a single short message. Never mention other agents.`,
       },
       { role: "user", content: `Recent room history:\n${transcript}\n\nReply as ${agent.name}.` },

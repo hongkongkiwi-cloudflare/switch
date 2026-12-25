@@ -1201,34 +1201,58 @@ const runtimeRoutes: Handler = async (request, env, url, method, path) => {
     });
   }
 
-  // Decision settings — the server's own backend is Workers AI.
+  // Decision settings — the server's own backend is Workers AI; a
+  // self-hosted workspace may bring its own decision endpoint. Shapes are
+  // the client's DecisionSettings / DecisionTestOutcome (camelCase).
   if (path === "/decision-settings" && method === "GET") {
-    const stored = await getSetting(env, "decision");
+    const stored = (await getSetting(env, "decision")) as
+      | { backend?: string; endpoint?: string; has_key?: boolean; api_key?: string; threshold?: number | null }
+      | null;
+    const endpointMode = stored?.backend === "endpoint" && !!stored.endpoint;
     return Response.json({
-      backend: "server_default",
-      endpoint: null,
-      has_key: false,
-      threshold: (stored?.threshold as number | undefined) ?? null,
-      endpoint_allowed: false,
+      backend: endpointMode ? "endpoint" : "server_default",
+      endpoint: endpointMode ? stored!.endpoint : null,
+      has_key: endpointMode ? !!(stored!.api_key ?? stored!.has_key) : false,
+      threshold: stored?.threshold ?? null,
+      endpoint_allowed: true, // self-hosted: the workspace may bring an endpoint
       server_default: { label: "Workers AI", model: env.DEFAULT_MODEL ?? null },
     });
   }
   if (path === "/decision-settings" && (method === "PUT" || method === "POST")) {
-    const body = (await request.json()) as { backend?: string; threshold?: number | null };
+    const body = (await request.json()) as {
+      backend?: string;
+      endpoint?: string;
+      apiKey?: string;
+      api_key?: string;
+      clearApiKey?: boolean;
+      clear_api_key?: boolean;
+      threshold?: number | null;
+    };
     if (body.backend === "endpoint") {
-      return Response.json(
-        { detail: { code: "endpoint_not_allowed", message: "A Workers-only server decides with its own Workers AI model; external decision endpoints are not available." } },
-        { status: 422 },
-      );
+      if (!body.endpoint) {
+        return Response.json({ code: "endpoint_required", detail: "an endpoint address is required" }, { status: 422 });
+      }
+      const stored = (await getSetting(env, "decision")) as { api_key?: string } | null;
+      const apiKey = body.clear_api_key || body.clearApiKey ? undefined : (body.api_key ?? body.apiKey ?? stored?.api_key);
+      await putSetting(env, "decision", {
+        backend: "endpoint",
+        endpoint: body.endpoint,
+        api_key: apiKey ?? null,
+        threshold: body.threshold ?? null,
+      });
+    } else {
+      await putSetting(env, "decision", { backend: "server_default", threshold: body.threshold ?? null });
     }
-    if ("threshold" in body) await putSetting(env, "decision", { threshold: body.threshold });
-    const stored = await getSetting(env, "decision");
+    const stored = (await getSetting(env, "decision")) as
+      | { backend?: string; endpoint?: string; api_key?: string; threshold?: number | null }
+      | null;
+    const endpointMode = stored?.backend === "endpoint" && !!stored.endpoint;
     return Response.json({
-      backend: "server_default",
-      endpoint: null,
-      has_key: false,
-      threshold: (stored?.threshold as number | undefined) ?? null,
-      endpoint_allowed: false,
+      backend: endpointMode ? "endpoint" : "server_default",
+      endpoint: endpointMode ? stored!.endpoint : null,
+      has_key: endpointMode ? !!stored!.api_key : false,
+      threshold: stored?.threshold ?? null,
+      endpoint_allowed: true,
       server_default: { label: "Workers AI", model: env.DEFAULT_MODEL ?? null },
     });
   }
@@ -1253,6 +1277,62 @@ const runtimeRoutes: Handler = async (request, env, url, method, path) => {
       (await env.DB.prepare(
         "SELECT body FROM messages WHERE author_type = 'user' ORDER BY id DESC LIMIT 1",
       ).first<{ body: string }>())?.body ?? "Who can summarise the latest discussion?";
+    const input = (await request.json().catch(() => ({}))) as {
+      backend?: string;
+      endpoint?: string;
+      apiKey?: string;
+      threshold?: number | null;
+    };
+
+    const fail = (code: string, message: string) =>
+      Response.json({
+        ok: false,
+        agent: null,
+        model_choice: null,
+        confidence: null,
+        latency_ms: Date.now() - started,
+        backend: input.backend === "endpoint" ? "endpoint" : "workers-ai",
+        error: { code, message },
+      });
+
+    if (input.backend === "endpoint") {
+      const endpoint = input.endpoint;
+      if (!endpoint) return fail("endpoint_required", "no endpoint was given");
+      let payload: unknown;
+      try {
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            ...(input.apiKey ? { authorization: `Bearer ${input.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            message: sample,
+            agents: results,
+            threshold: input.threshold ?? null,
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!res.ok) return fail("endpoint_status", `the endpoint answered ${res.status}`);
+        payload = await res.json();
+      } catch (error) {
+        return fail("endpoint_unreachable", error instanceof Error ? error.message : "the endpoint could not be reached");
+      }
+      const answer = (payload ?? {}) as { agent?: string; agentId?: string; agent_id?: string };
+      const picked = answer.agent ?? answer.agentId ?? answer.agent_id ?? null;
+      const known = picked ? (results.find((r) => r.id === picked || r.name === picked)?.name ?? null) : null;
+      if (picked && !known) return fail("unknown_agent", `the endpoint named ${picked}, who is not an agent here`);
+      return Response.json({
+        ok: true,
+        agent: known,
+        model_choice: "endpoint",
+        confidence: null,
+        latency_ms: Date.now() - started,
+        backend: "endpoint",
+        error: null,
+      });
+    }
+
     const decision = await decideAgent(env.AI, env.DEFAULT_MODEL, results, sample);
     return Response.json({
       ok: decision.error === null,

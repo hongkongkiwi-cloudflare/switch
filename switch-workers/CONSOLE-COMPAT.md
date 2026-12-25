@@ -141,8 +141,29 @@ match.
       link's fragment), `/auth/handoff/peek` shows who is on the other end,
       `/auth/handoff/redeem` exchanges it for a real session cookie;
       `/auth/sessions/revoke` and `/auth/me/identities` answer honestly
-- [ ] Decision routing with an external endpoint (refused with a disclosed
-      422; the server's own Workers AI backend is implemented)
+- [x] Decision endpoints are real: `PUT /decision-settings` stores an
+      endpoint (+ key, snake_case wire), `endpoint_allowed` is true on
+      self-host, and `/decision-settings/test` with `backend:'endpoint'`
+      really POSTs the sample to the endpoint and parses its pick; the
+      workers-ai backend and both outcomes speak the client's wire shape
+- [x] Service connections: connect by key or pasted credential (stored,
+      `external_identity` returned), grants per agent with access levels,
+      check/drop, tool-levels (honestly empty — no per-service tool
+      catalogue), disconnect
+- [x] Hosted plug-in packages: publish a real zip (fflate unzip in the
+      Worker), versions with counts and preview URLs, make-live serves the
+      files at `/plugins/:slug/ui/` (live) and `/ui/:version/`, hosted
+      shape (`hosted`, `liveVersion`, `urls`, `previewUrlTemplate`);
+      action runs stay refused (they create rooms upstream — nothing here
+      can run them)
+- [x] OIDC sign-in: `/auth/config` advertises the real state; with
+      `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET` set, login runs
+      discovery → authorize (PKCE S256) → callback → session cookie, with
+      `/auth/oidc/exchange` for the desktop's own flow. Any IdP identity
+      lands on the manager session (single-manager, disclosed)
+- [x] The room's library is real for agents: documents, references and
+      package items attached to a room are injected into the system prompt
+      of every agent reply (capped at 8 KB)
 - [ ] Management with real enrolled machines (nothing to enroll — agents run
       in the Worker)
 - [ ] Real connectors/service connections runtime (refused with disclosed

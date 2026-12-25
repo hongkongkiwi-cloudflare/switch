@@ -53,6 +53,10 @@ declare global {
     ANTHROPIC_API_KEY?: string;
     CF_ACCESS_TEAM?: string;
     CF_ACCESS_AUD?: string;
+    OIDC_ISSUER?: string;
+    OIDC_CLIENT_ID?: string;
+    OIDC_CLIENT_SECRET?: string;
+    OIDC_PROVIDER_LABEL?: string;
     CHANGES: { idFromName(name: string): DurableObjectId; get(id: DurableObjectId): DurableObjectStub };
   }
 }
