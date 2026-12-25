@@ -5,6 +5,7 @@
 // object can sleep between messages without dropping connections.
 
 import { DurableObject } from "cloudflare:workers";
+import { extractMentions } from "./lib";
 
 interface ChatMessage {
   id: number;
@@ -39,7 +40,7 @@ export class RoomDO extends DurableObject<Env> {
       .first<ChatMessage>();
     if (!result) throw new Error("message insert returned no row");
 
-    const mentions = [...new Set([...body.matchAll(/@([a-z0-9_-]+)/gi)].map((m) => m[1].toLowerCase()))];
+    const mentions = extractMentions(body);
     this.broadcast({ type: "message", message: result });
     return { message: result, mentions };
   }

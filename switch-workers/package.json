@@ -11,5 +11,8 @@
   "devDependencies": {
     "typescript": "^5.7.0",
     "wrangler": "^4.0.0"
+  },
+  "dependencies": {
+    "vitest": "^5.1.2"
   }
 }

@@ -46,7 +46,12 @@ const $ = (id) => document.getElementById(id);
 let room = null, ws = null, name = localStorage.getItem("name") || "";
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { ...opts, headers: { "content-type": "application/json", ...(opts.headers || {}) } });
+  const token = localStorage.getItem("switchAccessToken") || "";
+  const res = await fetch(path, { ...opts, headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}), ...(opts.headers || {}) } });
+  if (res.status === 401 && !localStorage.getItem("switchAccessToken")) {
+    localStorage.setItem("switchAccessToken", prompt("Access token (ACCESS_TOKEN secret):") || "");
+    return api(path, opts);
+  }
   if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || res.statusText);
   return res.json();
 }
@@ -78,7 +83,8 @@ async function openRoom(name_) {
   const msgs = await api(`/api/rooms/${room}/messages`);
   msgs.forEach(addMessage);
   if (ws) ws.close();
-  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/rooms/${room}/ws`);
+  const token = localStorage.getItem("switchAccessToken") || "";
+  ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/rooms/${room}/ws${token ? "?token=" + encodeURIComponent(token) : ""}`);
   ws.onmessage = (e) => { const ev = JSON.parse(e.data); if (ev.type === "message") addMessage(ev.message); };
   $("hint").textContent = `In room "${room}". Create agents via the sidebar, then @mention them.`;
 }

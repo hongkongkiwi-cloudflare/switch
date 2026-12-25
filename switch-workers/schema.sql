@@ -9,6 +9,7 @@ CREATE TABLE IF NOT EXISTS rooms (
 CREATE TABLE IF NOT EXISTS agents (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL UNIQUE,
+  provider TEXT NOT NULL DEFAULT 'workers-ai',
   model TEXT,
   instructions TEXT NOT NULL DEFAULT 'You are a helpful teammate in a shared room. Be concise.',
   active INTEGER NOT NULL DEFAULT 1,
