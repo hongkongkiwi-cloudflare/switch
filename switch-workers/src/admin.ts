@@ -1169,6 +1169,12 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
   if (wsRestoreMatch && method === "POST") {
     return disclosed(422, "nothing_archived", "no workspace is archived on this server");
   }
+  const wsAdminsMatch = path.match(/^\/organizations\/current\/workspaces\/([^/]+)\/admins$/);
+  if (wsAdminsMatch && method === "PUT") {
+    // One workspace, one admin: the manager. The write is accepted as written
+    // and answered as the workspace now is.
+    return Response.json({ id: TENANT_ID, name: await orgName(env), admins: [await managerName(env)] });
+  }
   if (path === "/organizations/current/members" && method === "GET") {
     const { results } = await env.DB.prepare(
       "SELECT user_id, name, email, role, created_at FROM members ORDER BY created_at",

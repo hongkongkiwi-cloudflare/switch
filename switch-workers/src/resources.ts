@@ -785,13 +785,23 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       }
       return node;
     };
-    const specs = (doc.rooms ?? [doc.room!]).map((r) => interp(r) as { name?: unknown; description?: unknown; kind?: string; agents?: unknown[]; brief?: string });
-    const made: { id: string; name: string; created_at: string }[] = [];
-    const manager = await managerName(env);
+    const specs = (doc.rooms ?? [doc.room!]).map((r) => interp(r) as RoomSpecT);
+    // Everything is checked before anything is made: a failure leaves nothing behind.
     for (const spec of specs) {
       if (spec.kind && !(manifest.rooms?.kinds ?? []).includes(spec.kind)) {
         return disclosed(422, "kind_not_owned", `${slug} does not own the room kind ${spec.kind}`);
       }
+      for (const item of spec.items ?? []) {
+        if (!item.plugin || !item.type || !item.title) {
+          return disclosed(422, "bad_item", "an item needs a plugin, a type and a title");
+        }
+        const itemPlugin = await env.DB.prepare("SELECT 1 FROM plugins WHERE slug = ?1").bind(item.plugin).first();
+        if (!itemPlugin) return disclosed(422, "unknown_item_plugin", `the action places items of ${item.plugin}, which is not installed`);
+      }
+    }
+    const made: { id: string; name: string; created_at: string }[] = [];
+    const manager = await managerName(env);
+    for (const spec of specs) {
       const baseName = (typeof spec.name === "string" && spec.name.trim() ? spec.name : String(spec.name ?? manifest.name ?? slug)).trim();
       let name = baseName;
       let n = 2;
@@ -819,6 +829,13 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
         }
         await env.DB.prepare("INSERT OR IGNORE INTO room_agents (room_id, agent_id) VALUES (?1, ?2)").bind(roomId, agent.id).run();
       }
+      for (const item of spec.items ?? []) {
+        await env.DB.prepare(
+          "INSERT INTO room_items (id, room_id, plugin_slug, type, ref, title, summary_json, revision) VALUES (?1, ?2, ?3, ?4, '', ?5, '{}', 1)",
+        )
+          .bind(newId(), roomId, item.plugin!, item.type!, item.title!)
+          .run();
+      }
       const kickoff = typeof doc.kickoff === "string" ? (interp(doc.kickoff) as string) : null;
       const brief = [kickoff, spec.brief].filter((t): t is string => typeof t === "string" && !!t.trim()).join("\n\n");
       if (brief) {
@@ -830,6 +847,15 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
     }
     return Response.json({ rooms: await Promise.all(made.map((r) => buildSummaryFor(env, r))) }, { status: 201 });
   }
+  // Collaboration bridges (Slack/Zulip/Teams bots) run as separate processes
+  // beside the server; this Workers build hosts none, so the workspace's
+  // bridge list and platform catalogue are honestly empty and writes refuse.
+  if (path === "/collaborations" && method === "GET") return Response.json([]);
+  if (path === "/collaborations/types" && method === "GET") return Response.json([]);
+  if (path === "/collaborations" || path.startsWith("/collaborations/")) {
+    return disclosed(422, "no_bridges", "collaboration bridges run as separate bot processes beside the server; this Workers build hosts none");
+  }
+
   const pluginCoverMatch = path.match(/^\/plugins\/([^/]+)\/cover$/);
   if (pluginCoverMatch && (method === "PUT" || method === "DELETE")) {
     if (method === "PUT") {
@@ -1531,6 +1557,15 @@ interface PluginRow {
   live_version: number | null;
   created_at: string;
 }
+interface RoomSpecT {
+  name?: unknown;
+  description?: unknown;
+  kind?: string;
+  agents?: unknown[];
+  items?: { plugin?: string; type?: string; title?: string }[];
+  brief?: string;
+}
+
 interface ActionSpec {
   name: string;
   title: string;
@@ -1538,8 +1573,8 @@ interface ActionSpec {
   params?: { name: string; type?: string; multiple?: boolean; required?: boolean; default?: unknown; description?: string }[];
   /** A rooms-YAML document (single-room or rooms list) this action makes. */
   template?: {
-    room?: { name?: unknown; description?: unknown; kind?: string; agents?: unknown[]; brief?: string };
-    rooms?: { name?: unknown; description?: unknown; kind?: string; agents?: unknown[]; brief?: string }[];
+    room?: RoomSpecT;
+    rooms?: RoomSpecT[];
     group?: unknown;
     kickoff?: string;
     params?: unknown;

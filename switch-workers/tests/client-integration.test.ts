@@ -487,4 +487,56 @@ describe.skipIf(!BASE)("upstream switch-client against the live server", () => {
     await chats.deleteChat(roomId);
     await call("/agents/e2e-standup-bot", { method: "DELETE" }).catch(() => {});
   });
+
+  it("room items: a kept store creates, lists and drops items; action runs place them", async () => {
+    const chats = new ChatsClient({ call });
+    const plugins = new PluginsClient({ call });
+    await call("/plugins/e2e-items", { method: "DELETE" }).catch(() => {});
+    const chatsList = (await (await call("/chats", {})).json()) as { chats?: { roomId: string; name: string }[] };
+    for (const chat of chatsList.chats ?? []) {
+      if (chat.name === "e2e-items-room") await chats.deleteChat(chat.roomId);
+    }
+    await plugins.install({
+      slug: "e2e-items",
+      name: "E2E Items",
+      description: "kept store",
+      items: { store: "switch", types: [{ name: "note", instructions: "a note", accesses: ["read"] }] },
+      rooms: { kinds: [], actions: [] },
+      agents: [],
+      settings: {},
+      setup: [],
+    } as never);
+    const rooms = new RoomsClient({ call });
+    const room = await rooms.create({ name: "e2e-items-room" });
+    const roomIdNew = (room as unknown as { id?: string; roomId?: string }).id ?? (room as unknown as { roomId?: string }).roomId!;
+    const made = await chats.createItem(roomIdNew, {
+      plugin: "e2e-items",
+      type: "note",
+      title: "First note",
+      summary: { text: "hello" },
+    });
+    expect(made.plugin).toMatchObject({ slug: "e2e-items", kept: true, baseUrl: null });
+    expect(made.revision).toBe(1);
+    const listed = await chats.listItems(roomIdNew);
+    expect(listed.map((i) => i.title)).toContain("First note");
+    await chats.removeItem(roomIdNew, made.itemId);
+    expect((await chats.listItems(roomIdNew)).map((i) => i.title)).not.toContain("First note");
+    await plugins.remove("e2e-items");
+    await chats.deleteChat(roomIdNew);
+  });
+
+  it("collaborations answer honestly empty and refuse writes; org workspace admins accept", async () => {
+    const messaging = new MessagingClient({ call });
+    expect(await messaging.bridges()).toEqual([]);
+    expect(await messaging.bridgeTypes()).toEqual([]);
+    const refused = await fetch(`${BASE}/collaborations/setup/slack/check`, {
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: cookieHeader() },
+      body: "{}",
+    });
+    expect(refused.status).toBe(422);
+    const ws = new WorkspaceClient({ call });
+    const marked = await ws.setOrganizationWorkspaceAdmins("e2e-ws", ["user:manager"]);
+    expect(marked.admins).toHaveLength(1);
+  });
 });

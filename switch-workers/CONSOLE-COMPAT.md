@@ -154,6 +154,17 @@ match.
       Worker), versions with counts and preview URLs, make-live serves the
       files at `/plugins/:slug/ui/` (live) and `/ui/:version/`, hosted
       shape (`hosted`, `liveVersion`, `urls`, `previewUrlTemplate`)
+- [x] Room items are real for kept stores: `GET/POST /chats/:room/items`
+      and `DELETE .../items/:id` store plug-in items in D1 (migration 0008)
+      when the plug-in's manifest keeps them itself
+      (`items.store: 'switch'`); external-store writes refuse loudly, and
+      `item pass` refuses (the plug-in's app is not reachable). Action
+      runs place their template's `items:` the same way
+- [x] Collaborations answer honestly: `GET /collaborations` and
+      `/collaborations/types` are empty (this build hosts no bridge bot
+      processes) and every write refuses with `no_bridges`
+- [x] `PUT /organizations/current/workspaces/:id/admins` accepts and
+      answers the workspace as it is (one admin: the manager)
 - [x] Plug-in action runs are real: `POST /plugins/:slug/actions/:name`
       resolves the action's params (defaults, required, multiple), reads
       the manifest's rooms-YAML template (single-room or rooms list),

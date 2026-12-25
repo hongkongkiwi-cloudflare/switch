@@ -12,6 +12,8 @@ import { bearerToken, secretsEqual } from "./lib";
 import { dispatchNewMessage } from "./agents";
 import { handleTier2 } from "./tier2";
 import { managerName, passwordMatches } from "./admin";
+import { notifyChange } from "./changes";
+import { newId } from "./admin";
 
 // ── Response builders (the tested surface) ───────────────────────────────────
 
@@ -242,6 +244,73 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
     return new Response(bytes, { headers: { "content-type": row.mime, "content-disposition": `inline; filename="${encodeURIComponent(row.name)}"` } });
   }
 
+  // Room items: what a plug-in's store keeps for the room. Kept stores
+  // (manifest `items.store === 'switch'`) are real rows here; an external
+  // store's app is unreachable from this Worker, so its writes refuse.
+  const itemsMatch = /^\/chats\/([^/]+)\/items$/.exec(path);
+  if (itemsMatch && (method === "GET" || method === "POST")) {
+    const roomId = decodeURIComponent(itemsMatch[1]);
+    const room = await env.DB.prepare("SELECT id FROM rooms WHERE id = ?1").bind(roomId).first<{ id: string }>();
+    if (!room) return Response.json({ error: "chat not found" }, { status: 404 });
+    if (method === "GET") {
+      return Response.json({ items: await roomItemRows(env, roomId) });
+    }
+    const input = (await request.json().catch(() => ({}))) as {
+      plugin?: string;
+      type?: string;
+      title?: string;
+      ref?: string;
+      summary?: Record<string, unknown>;
+    };
+    if (!input.plugin || !input.type || !input.title) {
+      return Response.json({ error: "plugin, type and title are required" }, { status: 400 });
+    }
+    const row = await env.DB.prepare("SELECT name, manifest_json FROM plugins WHERE slug = ?1")
+      .bind(input.plugin)
+      .first<{ name: string; manifest_json: string }>();
+    if (!row) return Response.json({ error: "plug-in not installed" }, { status: 404 });
+    let manifest: { items?: { baseUrl?: string; store?: string } } | null = null;
+    try {
+      manifest = JSON.parse(row.manifest_json);
+    } catch {
+      manifest = null;
+    }
+    if (!manifest?.items) {
+      return Response.json({ error: "no_store", detail: `${row.name} keeps no items` }, { status: 422 });
+    }
+    if (manifest.items.store !== "switch") {
+      return Response.json(
+        { error: "store_unavailable", detail: `${row.name} keeps its items in its own app, which this server does not reach` },
+        { status: 422 },
+      );
+    }
+    const itemId = input.ref || newId();
+    await env.DB.prepare(
+      "INSERT INTO room_items (id, room_id, plugin_slug, type, ref, title, summary_json, revision) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1)",
+    )
+      .bind(itemId, roomId, input.plugin, input.type, input.ref ?? "", input.title, JSON.stringify(input.summary ?? {}))
+      .run();
+    void notifyChange(env, "rooms", roomId);
+    const items = await roomItemRows(env, roomId);
+    const made = items.find((i) => (i as { itemId?: string }).itemId === itemId) ?? items[0];
+    return Response.json({ item: made }, { status: 201 });
+  }
+  const itemMatch = /^\/chats\/([^/]+)\/items\/([^/]+)$/.exec(path);
+  if (itemMatch && method === "DELETE") {
+    await env.DB.prepare("DELETE FROM room_items WHERE room_id = ?1 AND id = ?2")
+      .bind(decodeURIComponent(itemMatch[1]), decodeURIComponent(itemMatch[2]))
+      .run();
+    void notifyChange(env, "rooms", decodeURIComponent(itemMatch[1]));
+    return new Response(null, { status: 204 });
+  }
+  const itemPassMatch = /^\/chats\/([^/]+)\/items\/([^/]+)\/pass$/.exec(path);
+  if (itemPassMatch && method === "POST") {
+    return Response.json(
+      { error: "no_plugin_app", detail: "the plug-in's app is not reachable from this server, so it cannot check an item pass" },
+      { status: 422 },
+    );
+  }
+
   if (path === "/chats/agent-candidates" && method === "GET") {
     const { results } = await env.DB.prepare("SELECT id FROM agents WHERE active = 1").all<{ id: string }>();
     return Response.json({ agentIds: results.map((r) => r.id) });
@@ -431,6 +500,62 @@ async function messagePage(env: Env, room: { id: string }, url: URL): Promise<un
 function roomStub(env: Env, roomId: string): DurableObjectStub<import("./room").RoomDO> {
   return env.ROOMS.getByName(roomId);
 }
+
+type ItemRow = {
+  id: string;
+  room_id: string;
+  plugin_slug: string;
+  plugin_name: string | null;
+  manifest_json: string | null;
+  type: string;
+  ref: string;
+  title: string;
+  summary_json: string;
+  revision: number;
+  updated_at: string;
+};
+
+function itemShape(row: ItemRow): unknown {
+  let manifest: { items?: { baseUrl?: string; store?: string } } | null = null;
+  try {
+    manifest = row.manifest_json ? (JSON.parse(row.manifest_json) as { items?: { baseUrl?: string; store?: string } }) : null;
+  } catch {
+    manifest = null;
+  }
+  let summary: Record<string, unknown> = {};
+  try {
+    summary = row.summary_json ? (JSON.parse(row.summary_json) as Record<string, unknown>) : {};
+  } catch {
+    summary = {};
+  }
+  return {
+    itemId: row.id,
+    roomId: row.room_id,
+    plugin: {
+      slug: row.plugin_slug,
+      name: row.plugin_name ?? row.plugin_slug,
+      baseUrl: manifest?.items?.baseUrl ?? null,
+      kept: manifest?.items?.store === "switch",
+    },
+    type: row.type,
+    ref: row.ref,
+    title: row.title,
+    summary,
+    revision: row.revision,
+    updatedAt: row.updated_at.includes("T") ? row.updated_at : `${row.updated_at.replace(" ", "T")}Z`,
+  };
+}
+
+async function roomItemRows(env: Env, roomId: string): Promise<unknown[]> {
+  const { results } = await env.DB.prepare(
+    "SELECT i.*, p.name AS plugin_name, p.manifest_json FROM room_items i " +
+      "LEFT JOIN plugins p ON p.slug = i.plugin_slug WHERE i.room_id = ?1 ORDER BY i.created_at, i.id",
+  )
+    .bind(roomId)
+    .all<ItemRow>();
+  return results.map(itemShape);
+}
+
 
 // ── The SSE cursor stream ────────────────────────────────────────────────────
 
