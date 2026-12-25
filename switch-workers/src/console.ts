@@ -367,7 +367,7 @@ async function listChats(env: Env): Promise<unknown[]> {
   return chats;
 }
 
-async function buildSummaryFor(
+export async function buildSummaryFor(
   env: Env,
   room: { id: string; name: string; created_at: string },
 ): Promise<unknown> {

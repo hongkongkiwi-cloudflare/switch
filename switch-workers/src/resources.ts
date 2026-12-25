@@ -6,6 +6,8 @@
 
 import { managerEmail, managerName, MANAGER_USER_ID, newId, getSetting, type Handler } from "./admin";
 import { notifyChange } from "./changes";
+import { dispatchNewMessage } from "./agents";
+import { buildSummaryFor } from "./console";
 import { unzipSync, strFromU8 } from "fflate";
 
 function now(): string {
@@ -707,11 +709,126 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
   }
   const pluginActionMatch = path.match(/^\/plugins\/([^/]+)\/actions\/([^/]+)$/);
   if (pluginActionMatch && method === "POST") {
-    const row = await env.DB.prepare("SELECT manifest_json FROM plugins WHERE slug = ?1").bind(pluginActionMatch[1]).first<{ manifest_json: string }>();
+    const slug = pluginActionMatch[1];
+    const actionName = decodeURIComponent(pluginActionMatch[2]);
+    const row = await env.DB.prepare("SELECT manifest_json, setup_json FROM plugins WHERE slug = ?1")
+      .bind(slug)
+      .first<{ manifest_json: string; setup_json: string | null }>();
     if (!row) return Response.json({ error: "not found" }, { status: 404 });
-    // The action's screens and callbacks live outside this Worker; nothing
-    // here can execute one.
-    return disclosed(422, "action_runtime_unavailable", "this Workers build cannot run plug-in actions; their UI is served from the manifest's urls");
+    let manifest: Manifest;
+    try {
+      manifest = JSON.parse(row.manifest_json) as Manifest;
+    } catch {
+      return disclosed(422, "bad_manifest", "the installed manifest is not readable JSON");
+    }
+    const action = (manifest.rooms?.actions ?? []).find((a): a is ActionSpec => !!a && typeof a === "object" && (a as ActionSpec).name === actionName);
+    if (!action) return disclosed(404, "no_such_action", `${slug} has no action named ${actionName}`);
+    // Required setup the workspace has not filled in refuses the run (as upstream).
+    const setupValues = row.setup_json ? (JSON.parse(row.setup_json) as Record<string, string>) : {};
+    const missingSetup = (manifest.setup ?? []).filter((entry) => entry.required !== false && !setupValues[entry.key]);
+    if (missingSetup.length > 0) {
+      return Response.json(
+        {
+          error: "needs_setup",
+          detail: `${manifest.name ?? slug} needs setup before it can start new rooms: ${missingSetup.map((e2) => e2.label).join(", ")}`,
+        },
+        { status: 409 },
+      );
+    }
+    const doc = action.template;
+    if (!doc || doc.group || (!doc.room && !(Array.isArray(doc.rooms) && doc.rooms.length > 0))) {
+      return disclosed(422, "bad_action", "the action's template makes no rooms this server can build");
+    }
+    const input = await body<{ params?: Record<string, unknown> }>();
+    const paramsIn = input.params ?? {};
+    const values: Record<string, unknown> = {};
+    for (const param of action.params ?? []) {
+      const given = paramsIn[param.name];
+      const hasDefault = param.default !== undefined && param.default !== null;
+      const resolved =
+        given !== undefined && given !== null && !(Array.isArray(given) && given.length === 0) ? given : param.default;
+      if ((param.required ?? !hasDefault) && (resolved === undefined || resolved === null || (Array.isArray(resolved) && resolved.length === 0))) {
+        return disclosed(422, "param_required", `the action's ${param.name} is required`);
+      }
+      if (resolved !== undefined) values[param.name] = resolved;
+    }
+    // `{name}` placeholders: a whole-string one reads the typed value, a list
+    // entry that is one expands a multiple param's values, one inside a
+    // longer string reads its text (lists join with ", ").
+    const declared = new Set(Object.keys(values));
+    const interp = (node: unknown): unknown => {
+      if (typeof node === "string") {
+        const whole = /^\{(\w+)\}$/.exec(node);
+        if (whole && declared.has(whole[1])) return values[whole[1]];
+        return node.replace(/\{(\w+)\}/g, (match, name: string) =>
+          declared.has(name)
+            ? Array.isArray(values[name])
+              ? (values[name] as unknown[]).map(String).join(", ")
+              : String(values[name])
+            : match,
+        );
+      }
+      if (Array.isArray(node)) {
+        const out: unknown[] = [];
+        for (const entry of node) {
+          const m = typeof entry === "string" ? /^\{(\w+)\}$/.exec(entry) : null;
+          if (m && declared.has(m[1]) && Array.isArray(values[m[1]])) {
+            out.push(...(values[m[1]] as unknown[]).map((v) => interp(v)));
+          } else out.push(interp(entry));
+        }
+        return out;
+      }
+      if (node && typeof node === "object") {
+        return Object.fromEntries(
+          Object.entries(node as Record<string, unknown>).map(([k, v]) => [k, interp(v)]),
+        );
+      }
+      return node;
+    };
+    const specs = (doc.rooms ?? [doc.room!]).map((r) => interp(r) as { name?: unknown; description?: unknown; kind?: string; agents?: unknown[]; brief?: string });
+    const made: { id: string; name: string; created_at: string }[] = [];
+    const manager = await managerName(env);
+    for (const spec of specs) {
+      if (spec.kind && !(manifest.rooms?.kinds ?? []).includes(spec.kind)) {
+        return disclosed(422, "kind_not_owned", `${slug} does not own the room kind ${spec.kind}`);
+      }
+      const baseName = (typeof spec.name === "string" && spec.name.trim() ? spec.name : String(spec.name ?? manifest.name ?? slug)).trim();
+      let name = baseName;
+      let n = 2;
+      while (await env.DB.prepare("SELECT 1 FROM rooms WHERE name = ?1").bind(name).first()) name = `${baseName} ${n++}`;
+      const roomId = newId();
+      await env.DB.prepare(
+        "INSERT INTO rooms (id, name, description, owner_id, settings_json) VALUES (?1, ?2, ?3, ?4, ?5)",
+      )
+        .bind(roomId, name, typeof spec.description === "string" ? spec.description : "", MANAGER_USER_ID, spec.kind ? JSON.stringify({ room_kind: spec.kind }) : "{}")
+        .run();
+      for (const entry of Array.isArray(spec.agents) ? spec.agents : []) {
+        if (typeof entry !== "string") continue;
+        const lower = entry.toLowerCase();
+        let agent = await env.DB.prepare("SELECT id FROM agents WHERE name = ?1").bind(lower).first<{ id: string }>();
+        if (!agent) {
+          const agentId = newId();
+          await env.DB.prepare(
+            "INSERT INTO agents (id, name, provider, model, instructions, description) VALUES (?1, ?2, 'workers-ai', NULL, ?3, ?4)",
+          )
+            .bind(agentId, lower, "You are a helpful teammate in a shared room. Be concise.", `Created by the ${slug} plug-in`)
+            .run();
+          agent = { id: agentId };
+          void notifyChange(env, "agents", agentId);
+          void notifyChange(env, "managed_agent", agentId);
+        }
+        await env.DB.prepare("INSERT OR IGNORE INTO room_agents (room_id, agent_id) VALUES (?1, ?2)").bind(roomId, agent.id).run();
+      }
+      const kickoff = typeof doc.kickoff === "string" ? (interp(doc.kickoff) as string) : null;
+      const brief = [kickoff, spec.brief].filter((t): t is string => typeof t === "string" && !!t.trim()).join("\n\n");
+      if (brief) {
+        const { message, mentions } = await env.ROOMS.getByName(roomId).post("user", manager.split(" ")[0] || "manager", brief, {});
+        await dispatchNewMessage(env, roomId, message, mentions, "user", brief);
+      }
+      void notifyChange(env, "rooms", roomId);
+      made.push({ id: roomId, name, created_at: now() });
+    }
+    return Response.json({ rooms: await Promise.all(made.map((r) => buildSummaryFor(env, r))) }, { status: 201 });
   }
   const pluginCoverMatch = path.match(/^\/plugins\/([^/]+)\/cover$/);
   if (pluginCoverMatch && (method === "PUT" || method === "DELETE")) {
@@ -1414,6 +1531,21 @@ interface PluginRow {
   live_version: number | null;
   created_at: string;
 }
+interface ActionSpec {
+  name: string;
+  title: string;
+  agentsMayRun?: boolean;
+  params?: { name: string; type?: string; multiple?: boolean; required?: boolean; default?: unknown; description?: string }[];
+  /** A rooms-YAML document (single-room or rooms list) this action makes. */
+  template?: {
+    room?: { name?: unknown; description?: unknown; kind?: string; agents?: unknown[]; brief?: string };
+    rooms?: { name?: unknown; description?: unknown; kind?: string; agents?: unknown[]; brief?: string }[];
+    group?: unknown;
+    kickoff?: string;
+    params?: unknown;
+  };
+}
+
 interface Manifest {
   slug: string;
   name?: string;
@@ -1692,13 +1824,24 @@ async function pluginShape(env: Env, row: PluginRow, origin = ""): Promise<Recor
       }
     : null;
   const actions = Array.isArray(manifest.rooms?.actions)
-    ? (manifest.rooms!.actions as unknown[]).filter(
-        (a): a is Record<string, unknown> =>
-          !!a &&
-          typeof a === "object" &&
-          typeof (a as Record<string, unknown>).name === "string" &&
-          typeof (a as Record<string, unknown>).title === "string",
-      )
+    ? (manifest.rooms!.actions as ActionSpec[])
+        .filter((a) => !!a && typeof a.name === "string" && typeof a.title === "string")
+        .map((a) => ({
+          name: a.name,
+          title: a.title,
+          agentsMayRun: a.agentsMayRun ?? false,
+          params: (a.params ?? []).map((param) => {
+            const hasDefault = param.default !== undefined && param.default !== null;
+            return {
+              name: param.name,
+              type: param.type ?? "string",
+              multiple: param.multiple ?? false,
+              required: param.required ?? !hasDefault,
+              ...(hasDefault ? { default: param.default } : {}),
+              description: param.description ?? null,
+            };
+          }),
+        }))
     : [];
   const agents = manifest.agents ?? [];
   let madeBy: { kind: "user"; id: string; name: string } | null = null;

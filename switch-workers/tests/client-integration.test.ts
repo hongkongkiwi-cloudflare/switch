@@ -422,4 +422,69 @@ describe.skipIf(!BASE)("upstream switch-client against the live server", () => {
     expect(live.status).toBe(200);
     await plugins.remove("e2e-hosted");
   });
+
+  it("plug-in action run: makes the room, posts the brief, wires the agent", async () => {
+    const plugins = new PluginsClient({ call });
+    const chats = new ChatsClient({ call });
+    await call("/plugins/e2e-actions", { method: "DELETE" }).catch(() => {});
+    // Clear residue from an earlier failed run so names come out unsuffixed.
+    const listed = (await (await call("/chats", {})).json()) as { chats?: { roomId: string; name: string }[] };
+    for (const chat of listed.chats ?? []) {
+      if (chat.name === "Platform standup" || chat.name === "Platform standup 2") {
+        await chats.deleteChat(chat.roomId);
+      }
+    }
+    await call("/agents/e2e-standup-bot", { method: "DELETE" }).catch(() => {});
+    const manifest = {
+      slug: "e2e-actions",
+      name: "E2E Actions",
+      description: "actions under test",
+      screens: { urls: ["https://e2e.example/app"] },
+      rooms: {
+        kinds: ["e2e-kind"],
+        actions: [
+          {
+            name: "standup",
+            title: "Standup room",
+            agentsMayRun: true,
+            params: [
+              { name: "team", type: "string", required: true },
+              { name: "helpers", type: "string", multiple: true, default: [] },
+            ],
+            template: {
+              room: {
+                name: "{team} standup",
+                description: "Daily standup for {team} with {helpers}",
+                kind: "e2e-kind",
+                agents: ["e2e-standup-bot"],
+                brief: "Welcome to {team} standup.",
+              },
+              kickoff: "Kickoff for {team}",
+            },
+          },
+        ],
+      },
+      agents: [],
+      settings: {},
+      setup: [],
+    };
+    const installed = await plugins.install(manifest as never);
+    expect(installed.plugin.actions).toHaveLength(1);
+    expect(installed.plugin.actions[0]).toMatchObject({ name: "standup", agentsMayRun: true });
+    expect(installed.plugin.actions[0].params[0]).toMatchObject({ name: "team", type: "string", required: true });
+    expect(installed.plugin.roomKinds).toContain("e2e-kind");
+    const run = await plugins.runAction("e2e-actions", "standup", { team: "Platform", helpers: ["alice", "bob"] });
+    expect(run.rooms).toHaveLength(1);
+    expect(run.rooms[0].name).toBe("Platform standup");
+    const roomId = run.rooms[0].roomId;
+    const page = await chats.fetchChatMessages(roomId, { beforeSeq: null, limit: 50 });
+    const bodies = page.messages.map((m) => m.body).join("\n");
+    expect(bodies).toContain("Kickoff for Platform");
+    expect(bodies).toContain("Welcome to Platform standup.");
+    const directory = new AgentDirectory({ call });
+    expect((await directory.listAgents()).some((a) => a.name === "e2e-standup-bot")).toBe(true);
+    await plugins.remove("e2e-actions");
+    await chats.deleteChat(roomId);
+    await call("/agents/e2e-standup-bot", { method: "DELETE" }).catch(() => {});
+  });
 });

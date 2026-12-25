@@ -153,9 +153,16 @@ match.
 - [x] Hosted plug-in packages: publish a real zip (fflate unzip in the
       Worker), versions with counts and preview URLs, make-live serves the
       files at `/plugins/:slug/ui/` (live) and `/ui/:version/`, hosted
-      shape (`hosted`, `liveVersion`, `urls`, `previewUrlTemplate`);
-      action runs stay refused (they create rooms upstream — nothing here
-      can run them)
+      shape (`hosted`, `liveVersion`, `urls`, `previewUrlTemplate`)
+- [x] Plug-in action runs are real: `POST /plugins/:slug/actions/:name`
+      resolves the action's params (defaults, required, multiple), reads
+      the manifest's rooms-YAML template (single-room or rooms list),
+      interpolates `{param}` placeholders (whole-field typed values,
+      list-expansion for multiple params), makes the rooms (unique names,
+      `room_kind` in settings, agents created/attached, kickoff+brief
+      posted as the manager and dispatched to agents), and answers
+      `{rooms: [chatSummary]}`. Group-form templates and unowned kinds
+      refuse loudly; missing required setup answers 409 `needs_setup`
 - [x] OIDC sign-in: `/auth/config` advertises the real state; with
       `OIDC_ISSUER`/`OIDC_CLIENT_ID`/`OIDC_CLIENT_SECRET` set, login runs
       discovery → authorize (PKCE S256) → callback → session cookie, with
