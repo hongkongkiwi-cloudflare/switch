@@ -57,6 +57,9 @@ npm run deploy
 
 Schema upgrades for an existing database: apply files in `migrations/`.
 
+-- Migration 0004 adds the Tier 2 tables (room_groups, room_agents, room_roles,
+-- templates, skills) and room/agent metadata columns.
+
 Console connects with the same URL it would use for any Switch server (the
 `/chats` gateway contract); sign in with the `CONSOLE_EMAIL` /
 `CONSOLE_PASSWORD` secrets. Tokens used on a live deployment are generated

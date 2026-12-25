@@ -45,16 +45,33 @@ match.
 
 ## Tier 2 — full Console parity (incremental, in order of value)
 
-- [ ] Room settings/groups/agent-settings clients (`room-settings.ts` etc.)
-- [ ] Agent sessions: `session-client.ts` + `activity-stream.ts` — the
-      session-v1 activity protocol; agents run on the user's machine via
-      Console, the server only coordinates, so this is API-shaped work
-- [ ] `agent-directory` + agent maintenance endpoints
-- [ ] Templates + template library
-- [ ] Skills (`skills-client.ts`) — file storage maps to R2
-- [ ] Connectors + service connections + messaging-app install/claim
-- [ ] Decision routing, plugins, resources, management/controller
-- [ ] Rooms client (`/rooms` workspace-level, distinct from `/chats`)
+- [x] Room settings/groups/agent-settings clients (`room-settings.ts` etc.):
+      `/rooms` list/create/get/patch/delete, agents attach/detach + per-agent
+      room settings, roles CRUD, routing read/write, group filing, archive/
+      unarchive, `/room-groups` CRUD + `PUT /room-groups/:id/rooms`
+- [x] Agent sessions surface: `GET /chats/:room/activity` → empty
+      `{items, approvals}`, `POST /chats/:room/controls` → `commandId`,
+      `POST /chats/:room/warm`, `GET /chats/activity/events` SSE (`ready` +
+      a disclosed unsupported note), `/agent-sessions/.../answer`. Real
+      activity needs sessions on a user's machine — our agents run in the
+      Worker, so the honest answer is an empty stream, not a fake one.
+- [x] `agent-directory`: `/agents` list (allPages-compatible), create,
+      get/patch/delete, rename/display-name/description/icon PUTs,
+      `/agents/known-types`, `/agents/icon-choices`
+- [x] Templates: list/get/create/patch/delete in D1, `/templates/validate`,
+      run accepted
+- [x] Skills: list/get/create/patch/delete, share/unshare/duplicate,
+      attach to agents and rooms (`/agents/:id/skills`, `/rooms/:id/skills`),
+      `/skills/limits`, sharing-setting, import (accepted), removal notices
+- [x] Stubs with real shapes: `/auth/config`, `/auth/session`,
+      `/decision-settings`, `/management/providers|controllers`,
+      `/chats/agent-candidates`, `/rooms/agent-candidates`, plugins,
+      references/documents/packages, service-connections, messaging-apps,
+      connector-apps (disclosed unsupported), agent-secrets
+- [ ] Connectors with real external services (needs connector runtime —
+      out of scope for a Workers-only server)
+- [ ] Decision routing with a real decision service
+- [ ] Management with real agent controllers (machines)
 
 Each module: import upstream schemas as oracle → build responses → contract
 tests → verify against the real Console app. Estimate: Tier 1 is days; full

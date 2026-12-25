@@ -9,6 +9,7 @@
 
 import { runAgent } from "./agents";
 import { bearerToken, secretsEqual } from "./lib";
+import { handleTier2 } from "./tier2";
 
 // ── Response builders (the tested surface) ───────────────────────────────────
 
@@ -204,6 +205,11 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
     return Response.json(await listChats(env));
   }
 
+  if (path === "/chats/agent-candidates" && method === "GET") {
+    const { results } = await env.DB.prepare("SELECT id FROM agents WHERE active = 1").all<{ id: string }>();
+    return Response.json({ agentIds: results.map((r) => r.id) });
+  }
+
   const roomMatch = /^\/chats\/([^/]+)(\/messages|\/read|\/agents)?$/.exec(path);
   if (roomMatch) {
     const roomId = decodeURIComponent(roomMatch[1]);
@@ -242,6 +248,11 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
       return Response.json({ ok: true });
     }
   }
+
+  // Tier 2: rooms/groups/agent-directory/templates/skills and the session,
+  // activity and management stubs. Chats routes above take precedence.
+  const tier2 = await handleTier2(request, env, path);
+  if (tier2) return tier2;
 
   // Startup probes Console may make before its features exist here: answer
   // with empty collections so the app renders instead of erroring.
