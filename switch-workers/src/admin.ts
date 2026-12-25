@@ -7,7 +7,8 @@
 // result.
 
 import { bearerToken, secretsEqual } from "./lib";
-import { consoleAuthorized } from "./console";
+import { COOKIE, consoleAuthorized, mintCookie } from "./console";
+import { notifyChange } from "./changes";
 
 export const TENANT_ID = "workspace-local";
 export const TENANT_SLUG = "workspace";
@@ -247,7 +248,7 @@ function disclosed(status: number, error: string, detail?: string): Response {
 
 export const adminRoutes: Handler = async (request, env, url, method, path) => {
   // /auth/* paths skip console.ts's auth gate, so these writes gate themselves.
-  if (path.startsWith("/auth/") && method !== "GET") {
+  if (path.startsWith("/auth/") && method !== "GET" && !path.startsWith("/auth/handoff")) {
     if (!(await consoleAuthorized(request, env, url))) {
       return Response.json({ error: "unauthorized" }, { status: 401 });
     }
@@ -376,6 +377,134 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
       "SELECT id, subject, message, page, created_at FROM support_requests ORDER BY created_at DESC LIMIT 100",
     ).all<{ id: string; subject: string; message: string; page: string | null; created_at: string }>();
     return Response.json(results);
+  }
+
+  // ── Browser handoff: Console's own session never leaves Console; the
+  // browser redeems a one-time code (in the link's fragment) for a session
+  // of its own. ──
+  if (path === "/auth/handoff" && method === "POST") {
+    const { next } = await body<{ next?: string }>();
+    const code = Array.from(crypto.getRandomValues(new Uint8Array(16)))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    const expires = new Date(Date.now() + 5 * 60 * 1000).toISOString();
+    await setSetting(env, `handoff:${code}`, { next: next ?? "/", exp: expires });
+    return Response.json({ path: `/auth/handoff#code=${code}`, expires_at: expires }, { status: 201 });
+  }
+  if (path === "/auth/handoff/peek" && method === "POST") {
+    const { code } = await body<{ code?: string }>();
+    const row = (await getSetting(env, `handoff:${code ?? ""}`)) as { exp: string } | null;
+    if (!row || row.exp < now()) {
+      return Response.json({ error: "handoff not found or expired" }, { status: 404 });
+    }
+    const existing = await consoleAuthorized(request, env, url);
+    return Response.json({
+      name: await managerName(env),
+      email: managerEmail(env),
+      workspace_name: await orgName(env),
+      signed_in_as: existing
+        ? { name: await managerName(env), email: managerEmail(env) }
+        : null,
+      same_person: existing,
+    });
+  }
+  if (path === "/auth/handoff/redeem" && method === "POST") {
+    const { code } = await body<{ code?: string }>();
+    const key = `handoff:${code ?? ""}`;
+    const row = (await getSetting(env, key)) as { next?: string; exp: string } | null;
+    if (!row || row.exp < now()) {
+      return Response.json({ error: "handoff not found or expired" }, { status: 404 });
+    }
+    await env.DB.prepare("DELETE FROM workspace_settings WHERE key = ?1").bind(key).run();
+    const cookie = await mintCookie(env);
+    const response = Response.json({ next: row.next ?? "/" });
+    response.headers.append(
+      "set-cookie",
+      `${COOKIE}=${encodeURIComponent(cookie)}; HttpOnly; Secure; Path=/; Max-Age=${30 * 24 * 3600}; SameSite=Lax`,
+    );
+    return response;
+  }
+  if (path === "/auth/sessions/revoke" && method === "POST") {
+    // One session per person here: revoking means signing out everywhere.
+    return Response.json({ ok: true, note: "single-session server; sign out to end it" });
+  }
+  if (path === "/auth/me/identities" && method === "GET") {
+    // Bridge-linked platform identities: no bridges run on this server.
+    return Response.json([]);
+  }
+  if (path === "/auth/me/identities/pending" && method === "GET") {
+    return Response.json([]);
+  }
+
+  // ── Room template JSON Schema (the params editor) ──
+  if (path === "/rooms/template-schema" && method === "GET") {
+    return Response.json({
+      $schema: "https://json-schema.org/draft/2020-12/schema",
+      type: "object",
+      properties: {
+        name: { type: "string", description: "The room's name" },
+        description: { type: "string", description: "What the room is for" },
+        instructions: { type: "string", description: "Standing instructions for the room" },
+        agents: {
+          type: "array",
+          description: "The agents the room runs",
+          items: {
+            type: "object",
+            properties: {
+              slot: { type: "string" },
+              name: { type: "string" },
+              description: { type: "string" },
+              display_name: { type: ["string", "null"] },
+              instructions: { type: ["string", "null"] },
+              provider: { type: "string", enum: ["workers-ai", "openai", "openai-compatible", "anthropic"] },
+              model: { type: ["string", "null"] },
+            },
+            required: ["slot", "name"],
+          },
+        },
+        params: {
+          type: "object",
+          description: "Values filled in when the template runs",
+          additionalProperties: { type: ["string", "number", "boolean"] },
+        },
+      },
+      required: ["name"],
+    });
+  }
+
+  // ── Room export as YAML (Console's template editor round-trips it) ──
+  const roomYamlMatch = path.match(/^\/rooms\/([^/]+)\/yaml$/);
+  if (roomYamlMatch && method === "GET") {
+    const room = await env.DB.prepare(
+      "SELECT id, name, description, instructions FROM rooms WHERE id = ?1",
+    )
+      .bind(roomYamlMatch[1])
+      .first<{ id: string; name: string; description: string | null; instructions: string | null }>();
+    if (!room) return Response.json({ error: "room not found" }, { status: 404 });
+    const agentRows = await env.DB.prepare(
+      "SELECT a.name, a.provider, a.model, a.instructions, a.display_name, a.description FROM room_agents ra JOIN agents a ON a.id = ra.agent_id WHERE ra.room_id = ?1",
+    )
+      .bind(roomYamlMatch[1])
+      .all<{ name: string; provider: string; model: string | null; instructions: string | null; display_name: string | null; description: string }>();
+    const yq = (v: string): string => JSON.stringify(v);
+    const lines: string[] = [
+      `name: ${yq(room.name)}`,
+      room.description ? `description: ${yq(room.description)}` : null,
+      room.instructions ? `instructions: ${yq(room.instructions)}` : null,
+      "agents:",
+    ].filter((l): l is string => l !== null);
+    for (const a of agentRows.results) {
+      lines.push(`  - slot: ${yq(a.name)}`);
+      lines.push(`    name: ${yq(a.name)}`);
+      if (a.description) lines.push(`    description: ${yq(a.description)}`);
+      if (a.display_name) lines.push(`    display_name: ${yq(a.display_name)}`);
+      if (a.instructions) lines.push(`    instructions: ${yq(a.instructions)}`);
+      lines.push(`    provider: ${yq(a.provider)}`);
+      if (a.model) lines.push(`    model: ${yq(a.model)}`);
+    }
+    return new Response(lines.join("\n") + "\n", {
+      headers: { "content-type": "application/x-yaml; charset=utf-8" },
+    });
   }
 
   // ── Workspaces (single tenant) ──
@@ -1228,6 +1357,7 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
     )
       .bind(newId(), `agent:${input.name.toLowerCase()}`, key, key.slice(0, 8), MANAGER_USER_ID, await managerName(env), agentId, input.name.toLowerCase())
       .run();
+    void notifyChange(env, "agents", agentId);
     return Response.json({ id: agentId, api_key: key, oauth_client_id: null, oauth_client_secret: null }, { status: 201 });
   }
   if (path === "/agents/register-other" && method === "POST") {
@@ -1325,6 +1455,8 @@ export const adminRoutes: Handler = async (request, env, url, method, path) => {
         .bind(roomId, created.agentId as string)
         .run();
     }
+    void notifyChange(env, "rooms", roomId);
+    for (const c of createdAgents) void notifyChange(env, "agents", c.agentId as string);
     return Response.json({
       kind: "created",
       created_agents: createdAgents.map((a) => ({

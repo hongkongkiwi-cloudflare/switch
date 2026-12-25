@@ -117,6 +117,21 @@ match.
       probe), test (real `tools/list`), CRUD, connect (real tool listing),
       icon (honestly null)
 - [x] Provider connections: GitHub status (not_connected until configured)
+- [x] The change socket (`/gateway/changes/ws`): a Durable Object holds every
+      connected Console, says hello with the kinds it covers, pings, and
+      pushes `{event:'changed'}` notices fired by the route handlers — lists
+      refresh live instead of polling
+- [x] `fetchChatMedia` (`GET /chats/:room/media?uri=`) serves attachment
+      bytes by the URI a message carries
+- [x] Skills: `remove-from-workspace` (real delete with counts),
+      `reimport` refused with a disclosed reason (no connector runtime);
+      `removal-preview` existed
+- [x] `/rooms/template-schema` (JSON Schema for the params editor) and
+      `GET /rooms/:id/yaml` (room + agents exported as YAML)
+- [x] Browser handoff: `POST /auth/handoff` mints a one-time code (in the
+      link's fragment), `/auth/handoff/peek` shows who is on the other end,
+      `/auth/handoff/redeem` exchanges it for a real session cookie;
+      `/auth/sessions/revoke` and `/auth/me/identities` answer honestly
 - [ ] Decision routing with an external endpoint (refused with a disclosed
       422; the server's own Workers AI backend is implemented)
 - [ ] Management with real enrolled machines (nothing to enroll — agents run

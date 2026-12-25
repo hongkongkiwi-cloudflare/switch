@@ -133,14 +133,14 @@ export function buildUserInfo(email: string): Record<string, unknown> {
 
 // ── Sessions ─────────────────────────────────────────────────────────────────
 
-const COOKIE = "sw_session";
+export const COOKIE = "sw_session";
 
 async function sessionKey(env: Env): Promise<string> {
   // Any stable secret works to sign session cookies; fall back to ADMIN_TOKEN.
   return env.SESSION_KEY ?? env.ADMIN_TOKEN ?? "";
 }
 
-async function mintCookie(env: Env): Promise<string> {
+export async function mintCookie(env: Env): Promise<string> {
   const exp = Date.now() + 30 * 24 * 3600 * 1000;
   const key = await sessionKey(env);
   const mac = await hmacHex(key, String(exp));
@@ -226,6 +226,20 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
 
   if (path === "/chats" && method === "GET") {
     return Response.json({ chats: await listChats(env) });
+  }
+
+  // fetchChatMedia: serve an attachment's bytes by the URI a message carries.
+  const mediaMatch = path.match(/^\/chats\/([^/]+)\/media$/);
+  if (mediaMatch && method === "GET") {
+    const uri = url.searchParams.get("uri") ?? "";
+    const id = uri.split("/").filter(Boolean).pop() ?? "";
+    if (!id) return Response.json({ error: "uri required" }, { status: 400 });
+    const row = await env.DB.prepare("SELECT name, mime, bytes FROM attachments WHERE id = ?1 AND room_id = ?2")
+      .bind(decodeURIComponent(id), mediaMatch[1])
+      .first<{ name: string; mime: string; bytes: Uint8Array | number[] | ArrayBuffer }>();
+    if (!row) return Response.json({ error: "media not found" }, { status: 404 });
+    const bytes = row.bytes instanceof Uint8Array ? row.bytes : Array.isArray(row.bytes) ? Uint8Array.from(row.bytes) : new Uint8Array(row.bytes);
+    return new Response(bytes, { headers: { "content-type": row.mime, "content-disposition": `inline; filename="${encodeURIComponent(row.name)}"` } });
   }
 
   if (path === "/chats/agent-candidates" && method === "GET") {

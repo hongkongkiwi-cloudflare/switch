@@ -21,6 +21,7 @@ import { nextCronRun } from "./cron";
 type Handler = (request: Request, env: Env, url: URL, method: string, path: string) => Promise<Response | null>;
 
 import { adminRoutes } from "./admin";
+import { notifyChange } from "./changes";
 import { resourceRoutes } from "./resources";
 
 export async function handleTier2(request: Request, env: Env, strippedPath: string): Promise<Response | null> {
@@ -174,6 +175,7 @@ const roomsRoutes: Handler = async (request, env, url, method, path) => {
         .bind(roomId, agentId)
         .run();
     }
+    void notifyChange(env, "rooms", roomId);
     await env.DB.prepare(
       "INSERT INTO messages (room_id, author_type, author, body) VALUES (?1, 'system', 'switch', ?2)",
     )
@@ -549,6 +551,8 @@ const agentRoutes: Handler = async (request, env, _url, method, path) => {
       return Response.json({ error: "agent name already exists" }, { status: 409 });
     }
     const agent = await agentRow(env, agentId);
+    void notifyChange(env, "agents", agentId);
+    void notifyChange(env, "managed_agent", agentId);
     return Response.json(buildAgentDetail(agent!, []), { status: 201 });
   }
 
@@ -600,6 +604,8 @@ const agentRoutes: Handler = async (request, env, _url, method, path) => {
         env.DB.prepare("DELETE FROM agent_skills WHERE agent_id = ?1").bind(agent.id),
         env.DB.prepare("DELETE FROM agents WHERE id = ?1").bind(agent.id),
       ]);
+      void notifyChange(env, "agents", agent.id);
+      void notifyChange(env, "managed_agent", agent.id);
       return Response.json({ ok: true, bridge_cleanup_failures: [] });
     }
 
@@ -915,7 +921,26 @@ const skillRoutes: Handler = async (request, env, url, method, path) => {
     const row = await env.DB.prepare("SELECT * FROM skills WHERE id = ?1").bind(skillId).first<SkillRow>();
     return Response.json(skillDetail(row!, [], []), { status: 201 });
   }
-  const skillMatch = /^\/skills\/([^/]+)(\/[a-z-]+)?$/.exec(path);
+  const skillMatch = /^\/skills\/([^/]+)(\/([a-z-]+))?$/.exec(path);
+  if (skillMatch && skillMatch[3] === "reimport" && method === "POST") {
+    // Skills arrive here through the Console, not through a connector, so
+    // there is nothing upstream to re-pull from.
+    return Response.json(
+      { error: "no_connector_runtime", detail: "this server has no connector runtime; create the skill again from its source" },
+      { status: 422 },
+    );
+  }
+  if (skillMatch && skillMatch[3] === "remove-from-workspace" && method === "POST") {
+    const row = await env.DB.prepare("SELECT id, title FROM skills WHERE id = ?1 OR slug = ?1").bind(skillMatch[1]).first<{ id: string; title: string }>();
+    if (!row) return Response.json({ error: "not found" }, { status: 404 });
+    const agents = await env.DB.prepare("SELECT COUNT(*) AS n FROM agent_skills WHERE skill_id = ?1").bind(skillMatch[1]).first<{ n: number }>();
+    const people = await env.DB.prepare("SELECT COUNT(*) AS n FROM room_skills WHERE skill_id = ?1").bind(skillMatch[1]).first<{ n: number }>();
+    await env.DB.prepare("DELETE FROM agent_skills WHERE skill_id = ?1").bind(skillMatch[1]).run();
+    await env.DB.prepare("DELETE FROM room_skills WHERE skill_id = ?1").bind(skillMatch[1]).run();
+    await env.DB.prepare("DELETE FROM skills WHERE id = ?1").bind(skillMatch[1]).run();
+    void notifyChange(env, "skills", skillMatch[1]);
+    return Response.json({ agents_count: agents?.n ?? 0, people_count: people?.n ?? 0, source_deleted: true });
+  }
   if (skillMatch) {
     const skillId = skillMatch[1];
     const sub = skillMatch[2];

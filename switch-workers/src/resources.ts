@@ -5,6 +5,7 @@
 // needs a runtime this Worker cannot host, the route refuses and says why.
 
 import { managerEmail, managerName, MANAGER_USER_ID, newId, getSetting, type Handler } from "./admin";
+import { notifyChange } from "./changes";
 
 function now(): string {
   return new Date().toISOString();
@@ -366,6 +367,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       )
       .run();
     const row = await env.DB.prepare("SELECT * FROM references_tbl WHERE id = ?1").bind(id).first<RefRow>();
+    void notifyChange(env, "library", id);
     return Response.json(referenceDetail(env, { ...row!, type_display_name: null }, 0, []), { status: 201 });
   }
   const refMatch = path.match(/^\/references\/([^/]+)$/);
@@ -441,6 +443,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       )
       .run();
     const row = await env.DB.prepare("SELECT * FROM documents WHERE id = ?1").bind(id).first<DocRow>();
+    void notifyChange(env, "library", id);
     return Response.json(documentDetail(row!, 0, [], true), { status: 201 });
   }
   const docMatch = path.match(/^\/documents\/([^/]+)$/);
@@ -541,6 +544,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       },
       { status: 201 },
     );
+    void notifyChange(env, "library", id);
   }
   const pkgItemMatch = path.match(/^\/packages\/([^/]+)\/(references|documents)\/([^/]+)$/);
   if (pkgItemMatch && (method === "POST" || method === "PUT")) {
@@ -638,6 +642,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .bind(manifest.slug, manifest.name ?? manifest.slug, manifest.description ?? null, JSON.stringify(manifest), secret, JSON.stringify({ id: MANAGER_USER_ID, name: await managerName(env) }))
       .run();
     const row = await env.DB.prepare("SELECT * FROM plugins WHERE slug = ?1").bind(manifest.slug).first<PluginRow>();
+    void notifyChange(env, "plugins", manifest.slug);
     return Response.json({ plugin: await pluginShape(env, row!), secret }, { status: 201 });
   }
   const pluginMatch = path.match(/^\/plugins\/([^/]+)$/);
@@ -670,6 +675,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
   if (pluginMatch && method === "DELETE") {
     await env.DB.prepare("DELETE FROM plugins WHERE slug = ?1").bind(pluginMatch[1]).run();
     await env.DB.prepare("DELETE FROM plugin_versions WHERE slug = ?1").bind(pluginMatch[1]).run();
+    void notifyChange(env, "plugins", pluginMatch[1]);
     return new Response(null, { status: 204 });
   }
   const pluginManifestMatch = path.match(/^\/plugins\/([^/]+)\/manifest$/);
@@ -823,6 +829,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
   const installMatch = path.match(/^\/messaging-apps\/installs\/([^/]+)$/);
   if (installMatch && method === "DELETE") {
     await env.DB.prepare("UPDATE messaging_installs SET status = 'disconnected', ended_at = ?1 WHERE id = ?2").bind(now(), installMatch[1]).run();
+    void notifyChange(env, "messaging", installMatch[1]);
     return new Response(null, { status: 204 });
   }
 
@@ -874,6 +881,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
         .run();
     }
     const row = await env.DB.prepare("SELECT * FROM agent_secrets WHERE id = ?1").bind(id).first<SecretRow>();
+    void notifyChange(env, "agent_secrets", row!.id);
     return Response.json(
       {
         secret: { id: row!.id, name: row!.name, note: row!.note, expires_at: row!.expires_at, created_at: row!.created_at, updated_at: row!.updated_at, grants: await grantsFor(env, row!.id) },
@@ -915,6 +923,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
     await env.DB.prepare("DELETE FROM agent_secret_grants WHERE secret_id = ?1").bind(secretMatch[1]).run();
     const res = await env.DB.prepare("DELETE FROM agent_secrets WHERE id = ?1").bind(secretMatch[1]).run();
     if (!res.meta.changes) return Response.json({ error: "not found" }, { status: 404 });
+    void notifyChange(env, "agent_secrets", secretMatch[1]);
     return Response.json({ ok: true });
   }
   const noteMatch = path.match(/^\/agent-secrets\/([^/]+)\/note$/);
@@ -929,6 +938,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
     const grants = await grantsFor(env, expiryMatch[1]);
     await env.DB.prepare("UPDATE agent_secrets SET expires_at = ?1, updated_at = ?2 WHERE id = ?3").bind(input.expires_at ?? null, now(), expiryMatch[1]).run();
     await env.DB.prepare("DELETE FROM agent_secret_grants WHERE secret_id = ?1").bind(expiryMatch[1]).run();
+    void notifyChange(env, "agent_secrets", expiryMatch[1]);
     return Response.json({
       revoked_grants: grants.length,
       message: grants.length ? "every grant was revoked; agents must be granted the secret again" : null,
@@ -947,6 +957,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
         .bind(input.delivery ?? "env", now(), existing.grant_id)
         .run();
       const row = await env.DB.prepare("SELECT * FROM agent_secret_grants WHERE grant_id = ?1").bind(existing.grant_id).first<GrantRow>();
+      void notifyChange(env, "agent_secrets", existing.grant_id);
       return Response.json(grantShape(row!));
     }
     const grantId = newId();
@@ -956,6 +967,7 @@ export const resourceRoutes: Handler = async (request, env, url, method, path) =
       .bind(grantId, grantMatch[1], grantMatch[2], "controller:workers-runtime", input.delivery ?? "env")
       .run();
     const row = await env.DB.prepare("SELECT * FROM agent_secret_grants WHERE grant_id = ?1").bind(grantId).first<GrantRow>();
+    void notifyChange(env, "agent_secrets", grantId);
     return Response.json(grantShape(row!), { status: 201 });
   }
   if (grantMatch && method === "DELETE") {
