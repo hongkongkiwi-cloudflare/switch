@@ -1,0 +1,58 @@
+// Cloudflare deployment for Switch (the server behind Switch Rooms).
+//
+// Everything you set as a Worker var or secret is forwarded verbatim into the
+// container's environment, so the configuration contract is exactly the
+// switch-core contract documented in this repo's .env.example. Secrets never
+// live in this file: set them with `wrangler secret put`.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "switch-rooms",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-15",
+  "observability": { "enabled": true, "head_sampling_rate": 1 },
+
+  // Keep the container warm. sleepAfter in src/index.ts is 10 minutes, so this
+  // cron pings /health every 4 minutes and a stopped server never has to cold
+  // start on a human. Delete the cron (and sleepAfter) if you prefer paying
+  // only for request minutes and accept cold starts.
+  "triggers": { "crons": ["*/4 * * * *"] },
+
+  "containers": [
+    {
+      "class_name": "SwitchServer",
+      "image": "./container/Dockerfile",
+      // 1 vCPU / 6 GiB / 12 GB disk. Disk is ephemeral: Postgres lives on
+      // Neon and skill files go to R2, so nothing here is lost on a stop.
+      // Raise to standard-3 if the server is under heavy agent load.
+      "instance_type": "standard-2",
+      "max_instances": 1
+    }
+  ],
+
+  "durable_objects": {
+    "bindings": [{ "name": "SWITCH_SERVER", "class_name": "SwitchServer" }]
+  },
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["SwitchServer"] }
+  ],
+
+  "vars": {
+    // Neon (and any real Postgres over the internet) requires TLS; local
+    // compose runs with the "disable" default, Cloudflare must not.
+    "DB_SSL_MODE": "require",
+    "DB_PORT": "5432",
+    // Must be the public hostname the server is reached on. Replace after you
+    // know the deployed workers.dev (or custom) domain.
+    "ID_SERVER_NAME": "switch-rooms.example.workers.dev",
+    // The server sits behind Cloudflare's HTTPS edge.
+    "GATEWAY_COOKIE_SECURE": "true"
+  }
+
+  // Set with `wrangler secret put` (see README.md):
+  //   DB_HOST, DB_NAME, DB_USER, DB_PASSWORD, DB_OWNER_USER, DB_OWNER_PASSWORD
+  //   SECRET_KEYS, CONTROLLER_TOKEN_SECRET, AGENT_REGISTRATION_TOKEN
+  //   GATEWAY_ADMIN_EMAIL, GATEWAY_ADMIN_PASSWORD
+  //   FRONTEND_BASE_URL, GATEWAY_PUBLIC_URL, MESSAGING_PUBLIC_URL
+  //   SKILL_* / AWS_* (R2 skill storage), messaging app credentials
+  //   CF_ACCESS_TEAM, CF_ACCESS_AUD (optional Cloudflare Access enforcement)
+}
