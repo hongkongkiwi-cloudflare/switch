@@ -20,11 +20,14 @@ import { nextCronRun } from "./cron";
 
 type Handler = (request: Request, env: Env, url: URL, method: string, path: string) => Promise<Response | null>;
 
+import { adminRoutes } from "./admin";
+import { resourceRoutes } from "./resources";
+
 export async function handleTier2(request: Request, env: Env, strippedPath: string): Promise<Response | null> {
   const url = new URL(request.url);
   const method = request.method;
   const path = decodeURIComponent(strippedPath).replace(/\/+$/, "") || "/";
-  for (const handler of [roomsRoutes, roomGroupsRoutes, agentRoutes, templateRoutes, skillRoutes, runtimeRoutes, stubRoutes]) {
+  for (const handler of [adminRoutes, resourceRoutes, roomsRoutes, roomGroupsRoutes, agentRoutes, templateRoutes, skillRoutes, runtimeRoutes, stubRoutes]) {
     const response = await (handler as Handler)(request, env, url, method, path);
     if (response) return response;
   }
@@ -536,7 +539,7 @@ const agentRoutes: Handler = async (request, env, _url, method, path) => {
           body.name.toLowerCase(),
           body.provider ?? "workers-ai",
           body.model ?? null,
-          body.instructions ?? null,
+          body.instructions ?? "You are a helpful teammate in a shared room. Be concise.",
           body.display_name ?? null,
           null,
           body.description ?? "",

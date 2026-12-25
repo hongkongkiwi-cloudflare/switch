@@ -11,6 +11,7 @@ import { runAgent } from "./agents";
 import { bearerToken, secretsEqual } from "./lib";
 import { dispatchNewMessage } from "./agents";
 import { handleTier2 } from "./tier2";
+import { managerName, passwordMatches } from "./admin";
 
 // ── Response builders (the tested surface) ───────────────────────────────────
 
@@ -190,7 +191,7 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
   if (path === "/auth/login" && method === "POST") {
     const { email, password } = (await request.json()) as { email?: string; password?: string };
     const emailOk = env.CONSOLE_EMAIL ? await secretsEqual(email ?? "", env.CONSOLE_EMAIL) : false;
-    const passwordOk = env.CONSOLE_PASSWORD ? await secretsEqual(password ?? "", env.CONSOLE_PASSWORD) : false;
+    const passwordOk = await passwordMatches(env, password ?? "");
     if (!emailOk || !passwordOk || !env.CONSOLE_EMAIL) {
       return Response.json({ error: "invalid credentials" }, { status: 401 });
     }
@@ -211,7 +212,7 @@ export async function handleConsole(request: Request, env: Env, ctx: ExecutionCo
 
   if (path === "/auth/me" && method === "GET") {
     if (!(await consoleAuthorized(request, env, url))) return Response.json({ error: "unauthorized" }, { status: 401 });
-    return Response.json({ ...buildUserInfo(env.CONSOLE_EMAIL ?? "manager@example.com"), has_password: true });
+    return Response.json({ ...buildUserInfo(env.CONSOLE_EMAIL ?? "manager@example.com"), name: await managerName(env), has_password: true });
   }
 
   const needsAuth = !path.startsWith("/auth/");

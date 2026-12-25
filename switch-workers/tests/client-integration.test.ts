@@ -12,7 +12,14 @@ import { RoomGroupsClient } from "../../console/packages/switch-client/src/clien
 import { AgentDirectory } from "../../console/packages/switch-client/src/client/agent-directory";
 import { createRoomSettingsClient } from "../../console/packages/switch-client/src/client/room-settings-client";
 import { TemplateLibraryClient } from "../../console/packages/switch-client/src/client/template-library-client";
+import { createTemplatesClient } from "../../console/packages/switch-client/src/client/templates-client";
 import { SkillsClient } from "../../console/packages/switch-client/src/client/skills-client";
+import { WorkspaceClient } from "../../console/packages/switch-client/src/client/workspace-client";
+import { ManagementClient } from "../../console/packages/switch-client/src/client/management-client";
+import { ResourcesClient } from "../../console/packages/switch-client/src/client/resources-client";
+import { PluginsClient } from "../../console/packages/switch-client/src/client/plugins-client";
+import { MessagingClient } from "../../console/packages/switch-client/src/client/messaging-client";
+import { ConnectorsClient } from "../../console/packages/switch-client/src/client/connectors-client";
 import type { ChatsRequest } from "../../console/packages/switch-client/src/client/chats-client";
 
 const BASE = process.env.SWITCH_E2E_BASE;
@@ -157,5 +164,193 @@ describe.skipIf(!BASE)("upstream switch-client against the live server", () => {
       await skills.detachFromAgent(agents[0].id, s.id);
     }
     await skills.delete(s.id);
+  });
+
+  it("workspace admin: tenant, members, api keys, guardrails, counts", async () => {
+    const ws = new WorkspaceClient({ call });
+    const tenant = await ws.currentTenant();
+    expect(tenant.id).toBe("workspace-local");
+    expect(tenant.administers).toBe(true);
+    const counts = await new AccountClient({ call }).workspaceCounts();
+    expect(counts[0].users).toBeGreaterThan(0);
+    const members = await ws.members(tenant.id);
+    expect(members.some((m) => m.role === "admin" && m.can_change_role === false)).toBe(true);
+    const key = await ws.createApiKey("e2e-key", "never");
+    expect(key.key.startsWith("swk_")).toBe(true);
+    expect(await ws.revealApiKey(key.id)).toBe(key.key);
+    await ws.deleteApiKey(key.id);
+    const guardrails = await ws.workspaceGuardrails();
+    expect(typeof guardrails.checking).toBe("boolean");
+    const org = await ws.currentOrganization();
+    expect(org.administers).toBe(true);
+  });
+
+  it("invitations: create, preview, accept as the manager, consumed", async () => {
+    const ws = new WorkspaceClient({ call });
+    const account = new AccountClient({ call });
+    const tenant = await ws.currentTenant();
+    const invite = await ws.createInvitation(tenant.id, { role: "member", email: EMAIL, expires_in_hours: 24, uses_remaining: 1 });
+    expect(invite.token).toBeTruthy();
+    const preview = await account.previewInvitation(invite.token);
+    expect(preview.workspace_name).toBeTruthy();
+    const mine = await account.myInvitations();
+    const addressed = mine.find((i) => i.id === invite.id);
+    expect(addressed).toBeTruthy();
+    const accepted = await account.acceptMyInvitation(addressed!);
+    expect(accepted.id).toBe("workspace-local");
+    const remaining = await ws.invitations(tenant.id);
+    expect(remaining.every((i) => i.id !== invite.id)).toBe(true);
+  });
+
+  it("management: enrollment code, operations, workspace devices", async () => {
+    const mgmt = new ManagementClient({ call });
+    const code = await mgmt.createEnrollmentCode();
+    expect(code.remote_devices?.supported).toBe(false);
+    const op = await mgmt.createOperation({ controller_id: "controller:workers-runtime", agent_id: null, kind: "agent.restart", params: {} });
+    expect(op.state).toBe("succeeded");
+    const ops = await mgmt.operations("controller:workers-runtime");
+    expect(ops.some((o) => o.id === op.id)).toBe(true);
+    const workspace = await mgmt.workspaceDevices();
+    expect(workspace.managed_agents.length).toBeGreaterThan(0);
+  });
+
+  it("registers an agent and reads avatar settings", async () => {
+    const avatars = await directory.avatarSettings();
+    expect(typeof avatars.third_party_avatars_enabled).toBe("boolean");
+    await call("/agents/e2e-registered-agent", { method: "DELETE" }).catch(() => {});
+    const registered = await directory.registerKnown("claude_code", "e2e-registered-agent", "from the integration test", {});
+    expect(registered.api_key.startsWith("swk_")).toBe(true);
+    expect(registered.oauth_client_id).toBeNull();
+    await directory.delete(registered.id);
+  });
+
+  it("runs a template into a real room, then cleans up", async () => {
+    await call("/agents/e2e-templ-agent", { method: "DELETE" }).catch(() => {});
+    const runner = createTemplatesClient({ call });
+    const result = await runner.runTemplateWithAgents({
+      agents: [{
+        slot: "main",
+        name: "e2e-templ-agent",
+        description: "from the integration test",
+        displayName: "E2E Templ",
+        instructions: null,
+        provider: "workers-ai",
+        machine: "controller:workers-runtime",
+        model: null,
+        advancedConfig: null,
+        isolation: null,
+        autoMode: false,
+        autoApprove: [],
+        directory: null,
+        addressing: null,
+        connections: [],
+      }],
+      yamlText: null,
+      inputs: {},
+      templateName: "E2E template room",
+    });
+    expect(result.kind).toBe("created");
+    if (result.kind === "created") {
+      expect(result.createdAgents[0]?.machine.id).toBe("controller:workers-runtime");
+      if (result.room) await call(`/rooms/${result.room.id}`, { method: "DELETE" });
+      if (result.createdAgents[0]) await call(`/agents/${result.createdAgents[0].agentId}`, { method: "DELETE" });
+    }
+  });
+
+  it("account extras: license, acceptance, feature flags, team survey, rename", async () => {
+    const account = new AccountClient({ call });
+    const license = await account.license();
+    expect(license.version).toBe("switch-workers-1.0");
+    const accepted = await account.acceptLicense(license.version);
+    expect(accepted.accepted_version).toBe(license.version);
+    const flags = await account.featureFlags();
+    expect(Array.isArray(flags)).toBe(true);
+    const survey = await account.answerTeamSurvey({ company_size: "1-10", role: "engineer", use_cases: ["coding"], heard_from: null });
+    expect(survey.answers?.company_size).toBe("1-10");
+    const me = await account.me();
+    await account.changeMyName("E2E Manager");
+    const renamed = await account.me();
+    expect(renamed.name).toBe("E2E Manager");
+    await account.changeMyName(me.name);
+  });
+
+  it("resources: reference types, references, documents, packages", async () => {
+    const res = new ResourcesClient({ call });
+    const types = await res.referenceTypes();
+    expect(types.some((t) => t.is_builtin)).toBe(true);
+    const ref = await res.createReference({ read_visibility: "public", write_visibility: "public", type: "fact", name: "e2e-ref", description: "", instructions: "", value: { statement: "hi" } });
+    expect(ref.name).toBe("e2e-ref");
+    const gotRef = await res.getReference(ref.id);
+    expect(gotRef.value.statement).toBe("hi");
+    const doc = await res.createDocument({ read_visibility: "public", write_visibility: "public", name: "e2e-doc", description: "", instructions: "", content: "hello" });
+    expect((await res.getDocument(doc.id)).content).toBe("hello");
+    const pkg = await res.createPackage({ read_visibility: "public", write_visibility: "public", name: "e2e-pkg", description: "", instructions: "" });
+    expect((await res.getPackage(pkg.id)).name).toBe("e2e-pkg");
+    await res.addDocumentToPackage(pkg.id, doc.id);
+    expect((await res.getPackage(pkg.id)).documents_count).toBe(1);
+    expect((await res.deleteDocument(doc.id)).deleted_id).toBe(doc.id);
+    expect((await res.deleteReference(ref.id)).deleted_id).toBe(ref.id);
+    expect((await res.deletePackage(pkg.id)).deleted_id).toBe(pkg.id);
+  });
+
+  it("plug-ins: install from a manifest, list, setup, remove", async () => {
+    const plugins = new PluginsClient({ call });
+    const installed = await plugins.install({
+      pluginId: "e2e-plugin-1",
+      slug: "e2e-plugin",
+      name: "E2E Plugin",
+      description: "from the integration test",
+      store: null,
+      urls: ["https://example.com/ui"],
+      roomKinds: [],
+      actions: [],
+      agents: [],
+      settings: { token: "fill me" },
+      declared: false,
+      hosted: false,
+      liveVersion: null,
+      previewUrlTemplate: null,
+      about: { howItWorks: [], color: null, cover: null },
+      setup: [],
+      needsSetup: 0,
+      madeBy: null,
+      canManage: false,
+      createdAt: new Date().toISOString(),
+    } as never);
+    expect(installed.plugin.slug).toBe("e2e-plugin");
+    expect(installed.secret).toBeNull();
+    const list = await plugins.plugins();
+    expect(list.some((p) => p.slug === "e2e-plugin")).toBe(true);
+    await plugins.fillSetup("e2e-plugin", { token: "filled" });
+    const one = await plugins.plugin("e2e-plugin");
+    expect(one.needsSetup).toBe(0);
+    await plugins.remove("e2e-plugin");
+    expect((await plugins.plugins()).some((p) => p.slug === "e2e-plugin")).toBe(false);
+  });
+
+  it("messaging installs answer honestly empty", async () => {
+    const messaging = new MessagingClient({ call });
+    const installs = await messaging.installedApps();
+    expect(Array.isArray(installs)).toBe(true);
+  });
+
+  it("agent secrets: create, grant, expiry, delete", async () => {
+    const conn = new ConnectorsClient({ call });
+    const agents = await directory.listAgents();
+    expect(agents.length).toBeGreaterThan(0);
+    const secret = await conn.createAgentSecret({ name: "E2E_SECRET", value: "hunter2", note: "test", expiresAt: null, delivery: "env" });
+    expect(secret.name).toBe("E2E_SECRET");
+    await conn.putAgentSecretGrant(secret.id, agents[0].id, { delivery: "env" });
+    const secrets = await conn.agentSecrets();
+    expect(secrets.find((s) => s.id === secret.id)?.grants.length).toBe(1);
+    const change = await conn.setAgentSecretExpiry(secret.id, "2027-01-01T00:00:00Z");
+    expect(change.revoked_grants).toBe(1);
+    await conn.deleteAgentSecret(secret.id);
+  });
+
+  it("provider connections answer not_connected", async () => {
+    const conn = new ConnectorsClient({ call });
+    const gh = await conn.gitHubConnection();
+    expect(gh.status).toBe("not_connected");
   });
 });

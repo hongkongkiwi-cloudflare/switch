@@ -81,10 +81,48 @@ match.
       `SWITCH_E2E_BASE=… npx vitest run tests/client-integration.test.ts`
 - [x] Connectors + service connections: honest, disclosed stubs — a
       Workers-only server has no connector runtime
+- [x] Workspace admin: `/tenants/current` + counts + switch, members
+      (manager + accepted invitations), invitations (create/preview/accept,
+      consume on use), API keys (create/reveal/delete), workspace + org
+      guardrails, org services, retention policy with a real preview count,
+      people (from messages) and erasures (real deletions), budgets, usage
+      (honestly empty — Workers AI calls are not metered), `/license` +
+      acceptance, feature flags (honestly empty), team survey, `/auth/me`
+      PATCH rename + password change (PBKDF2 override honored at login) +
+      deletion check (refused, self-hosted), support requests stored for the
+      operator, ecosystem graph built from real agents and rooms
+- [x] Management: enrollment codes (real codes; remote devices disclosed
+      unsupported), operations (create + list, the Worker is the controller,
+      an operation against it succeeds with a note), `/management/workspace`
+      devices + managed agents + operations
+- [x] Agent registration: `/agents/register` + `/agents/register-other`
+      (real agent rows + an agent API key), `/agents/avatar-settings`
+- [x] Template runs: `/rooms/from-template` (creates agents + room, adopts
+      existing names, refuses unsupported providers with problems),
+      `/rooms/from-template-document`
+- [x] Library: reference types (3 builtins seeded + user CRUD), references,
+      documents, packages (with `addReferenceToPackage`/`addDocumentToPackage`
+      and counts) — all real D1 state
+- [x] Plug-ins: install/replace/remove from a manifest (`{plugins:[...]}`),
+      setup fill + needsSetup, secret rotation, versions list/detail/make-live,
+      drafts; hosted package upload and action runs are refused with disclosed
+      reasons (the Worker cannot unzip packages or run plug-in actions)
+- [x] Messaging apps: install records (`{installs:[...]}`), claim endpoint
+      refuses without `TELEGRAM_BOT_TOKEN`, installs of platform apps refuse
+      (no platform app registered)
+- [x] Agent secrets: create/update, grants per agent (revisioned), expiry
+      (revokes grants, reports how many), deliveries (empty until a
+      controller reports one), requests + decline
+- [x] Custom connectors: remote MCP servers — inspect (real `initialize`
+      probe), test (real `tools/list`), CRUD, connect (real tool listing),
+      icon (honestly null)
+- [x] Provider connections: GitHub status (not_connected until configured)
 - [ ] Decision routing with an external endpoint (refused with a disclosed
       422; the server's own Workers AI backend is implemented)
 - [ ] Management with real enrolled machines (nothing to enroll — agents run
       in the Worker)
+- [ ] Real connectors/service connections runtime (refused with disclosed
+      reasons; the grant bookkeeping exists)
 
 Each module: import upstream schemas as oracle → build responses → contract
 tests → verify against the real Console app. Estimate: Tier 1 is days; full
